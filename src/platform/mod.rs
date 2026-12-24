@@ -35,6 +35,10 @@ pub enum PlatformError {
 
 pub trait PinnedProcess {
     fn identity(&self) -> Result<NativeIdentity, PlatformError>;
+    /// The program it runs right now, sanitized. On Linux `exec` replaces the program while
+    /// keeping PID, creation stamp and owner, so the name has to be compared as well.
+    /// `None` where that cannot happen (Windows).
+    fn current_name(&self) -> Result<Option<String>, PlatformError>;
     /// Why the OS considers this process critical or a service, if it does.
     /// An error means "could not establish", which callers must treat as protected.
     fn protection(&self) -> Result<Option<String>, PlatformError>;
@@ -73,6 +77,11 @@ impl ProcessBackend for OsBackend {
 /// Reads a process's identity for display and later comparison. Read-only access.
 pub fn probe(pid: u32) -> Option<NativeIdentity> {
     imp::probe(pid)
+}
+
+/// See [`PinnedProcess::current_name`]. For display; read-only.
+pub fn current_name(pid: u32) -> Option<String> {
+    imp::current_name(pid)
 }
 
 /// True inside WSL, where readings describe the Linux guest and not the Windows host.

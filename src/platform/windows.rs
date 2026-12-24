@@ -110,6 +110,10 @@ pub fn probe(pid: u32) -> Option<NativeIdentity> {
     identity_of(&open_with(pid, PROCESS_QUERY_LIMITED_INFORMATION).ok()?).ok()
 }
 
+pub fn current_name(_pid: u32) -> Option<String> {
+    None
+}
+
 pub fn parent_pid(pid: u32) -> Option<u32> {
     // SAFETY: the snapshot handle is checked and owned; dwSize is set as documented.
     unsafe {
@@ -159,6 +163,10 @@ impl PinnedProcess for Pinned {
         id
     }
 
+    fn current_name(&self) -> Result<Option<String>, PlatformError> {
+        Ok(None)
+    }
+
     fn protection(&self) -> Result<Option<String>, PlatformError> {
         let (mut critical, mut session) = (0, 0);
         // SAFETY: live handle, valid out-pointers. The handle keeps the PID from recycling.
@@ -175,7 +183,12 @@ impl PinnedProcess for Pinned {
 
     fn terminate(&self) -> Result<(), PlatformError> {
         // SAFETY: live handle opened with PROCESS_TERMINATE.
-        check(unsafe { TerminateProcess(self.handle.0, 1) })
+        let result = check(unsafe { TerminateProcess(self.handle.0, 1) });
+        // Windows answers "access denied" for a process that has just exited.
+        if result == Err(PlatformError::AccessDenied) {
+            self.ensure_alive()?;
+        }
+        result
     }
 
     fn wait_exit(&self, timeout: Duration) -> Result<bool, PlatformError> {

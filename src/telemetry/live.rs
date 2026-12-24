@@ -311,6 +311,15 @@ fn process_sample(
     let totals = [usage.total_read_bytes, usage.total_written_bytes];
     let disk_readable = known.disk_readable || totals != [0, 0];
     let [read, write] = &mut known.disk;
+    // sysinfo reads name and path once per PID, but on Linux `exec` replaces both.
+    let mut name = clean(process.name());
+    let mut exe_path = process.exe().map(|path| clean(path.as_os_str()));
+    if let Some(current) = platform::current_name(pid).filter(|current| *current != name) {
+        name = current;
+        exe_path = std::fs::read_link(format!("/proc/{pid}/exe"))
+            .ok()
+            .map(|path| clean(path.as_os_str()));
+    }
     ProcessSample {
         identity: ProcessIdentity {
             source: SourceKind::Live,
@@ -318,16 +327,13 @@ fn process_sample(
             creation_id: known.native.as_ref().map(|n| n.creation),
             owner_id: known.native.as_ref().map(|n| n.owner.clone()),
         },
-        name: clean(process.name()),
+        name,
         cpu_percent: (cpu_ready && cpu_readable).then(|| process.cpu_usage()),
         memory_bytes: process.memory(),
         disk_read_bytes_per_sec: read.update(totals[0], elapsed).filter(|_| disk_readable),
         disk_write_bytes_per_sec: write.update(totals[1], elapsed).filter(|_| disk_readable),
         // Windows yields an empty path for processes it will not let us inspect.
-        exe_path: process
-            .exe()
-            .map(|path| clean(path.as_os_str()))
-            .filter(|path| !path.is_empty()),
+        exe_path: exe_path.filter(|path| !path.is_empty()),
     }
 }
 
@@ -534,6 +540,33 @@ mod tests {
         assert!(warm.cpu_total_percent.is_some());
         let me = warm.processes.iter().find(|p| p.identity.pid == pid);
         assert!(me.is_some_and(|p| p.cpu_percent.is_some()));
+    }
+
+    /// The confirmation prompt must name the program that would actually be ended.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_process_that_execs_shows_its_new_program() {
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", "read _; exec sleep 60"])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn disposable child");
+        let pid = child.id();
+        let mut source = LiveTelemetrySource::new(1);
+        let mut seen = || {
+            let sample = source.sample_after(SECOND);
+            let found = sample.processes.into_iter().find(|p| p.identity.pid == pid);
+            found.expect("child is listed")
+        };
+        let before = seen();
+        drop(child.stdin.take());
+        let after = (0..100).map(|_| seen()).find(|p| p.name == "sleep");
+        child.kill().expect("end child");
+        child.wait().expect("reap child");
+        let after = after.expect("new name shown");
+        assert_ne!(before.name, "sleep");
+        assert_eq!(before.identity, after.identity);
+        assert_ne!(before.exe_path, after.exe_path);
     }
 
     /// Review focus 1 and 5: hostile names, and state for exited processes.

@@ -17,6 +17,9 @@ impl PinnedProcess for Pinned {
     fn identity(&self) -> Result<NativeIdentity, PlatformError> {
         match *self {}
     }
+    fn current_name(&self) -> Result<Option<String>, PlatformError> {
+        match *self {}
+    }
     fn protection(&self) -> Result<Option<String>, PlatformError> {
         match *self {}
     }
@@ -29,6 +32,10 @@ impl PinnedProcess for Pinned {
 }
 
 pub fn probe(_pid: u32) -> Option<NativeIdentity> {
+    None
+}
+
+pub fn current_name(_pid: u32) -> Option<String> {
     None
 }
 
