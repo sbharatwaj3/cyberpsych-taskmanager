@@ -19,13 +19,15 @@ pub struct OpticScanner {
     state: OpticOverlayState,
     /// `(source_generation, sample_sequence)` applied last.
     sample: Option<(u64, u64)>,
+    /// Survives a reset, so a late sample of the old source cannot bring it back.
+    newest_generation: u64,
     processes: Vec<ProcessSample>,
     /// Lit billboards of running processes, left to right.
     slots: Vec<(usize, ProcessIdentity)>,
     /// One entry per process in `processes`, oldest reading first.
     histories: HashMap<ProcessIdentity, Vec<f32>>,
     /// Submitted, no final outcome yet. Outlives a source switch, as the signal does.
-    in_flight: Vec<ProcessIdentity>,
+    in_flight: Vec<FlatlineRequest>,
     /// Why actions are currently refused.
     blocked: Option<String>,
 }
@@ -55,12 +57,10 @@ impl OpticScanner {
     /// generation drops target, confirmation, search results and histories.
     pub fn sync(&mut self, snapshot: &SystemSnapshot, city: &CityState) {
         let key = (snapshot.source_generation, snapshot.sample_sequence);
-        if self
-            .sample
-            .is_some_and(|last| last.0 == key.0 && key.1 < last.1)
-        {
+        if key.0 < self.newest_generation || self.sample.is_some_and(|last| key < last) {
             return;
         }
+        self.newest_generation = key.0;
         if self.sample != Some(key) {
             if self.sample.is_some_and(|last| last.0 != key.0) {
                 self.reset_source();
@@ -82,7 +82,11 @@ impl OpticScanner {
             match action {
                 ConfirmFlatline => {
                     let request = self.state.pending_flatline.take()?;
-                    self.in_flight.push(request.identity.clone());
+                    if let Some(wait) = self.outstanding(&request.identity) {
+                        self.show_banner(wait);
+                        return None;
+                    }
+                    self.in_flight.push(request.clone());
                     return Some(request);
                 }
                 Dismiss => self.cancel_confirmation("nothing was sent"),
@@ -173,7 +177,7 @@ impl OpticScanner {
     pub fn apply_report(&mut self, report: &FlatlineReport) {
         let FlatlineReport { request, outcome } = report;
         if *outcome != KillOutcome::Pending {
-            self.in_flight.retain(|i| *i != request.identity);
+            self.in_flight.retain(|r| r.identity != request.identity);
         }
         if self.sample.map(|s| s.0) != Some(request.source_generation) {
             return;
@@ -185,7 +189,7 @@ impl OpticScanner {
             KillOutcome::StillRunning => format!("STILL RUNNING: {who}"),
             KillOutcome::Protected { reason } => format!("PROTECTED: {reason}"),
             KillOutcome::AlreadyExited => format!("ALREADY EXITED: {who}"),
-            KillOutcome::IdentityChanged => format!("NOT SENT, PID REUSED: {who}"),
+            KillOutcome::IdentityChanged => format!("NOT SENT, CHANGED: {who}"),
             KillOutcome::Unsupported { reason } => format!("UNSUPPORTED: {reason}"),
             KillOutcome::PermissionDenied => format!("PERMISSION DENIED: {who}"),
             KillOutcome::Failed { error } => format!("FAILED: {error}"),
@@ -345,8 +349,8 @@ impl OpticScanner {
             self.show_banner(format!("REFUSED: {reason}"));
         } else if identity.creation_id.is_none() || identity.owner_id.is_none() {
             self.show_banner(format!("READ-ONLY: {who}"));
-        } else if self.in_flight.contains(&identity) {
-            self.show_banner(format!("ALREADY SENT: {who}"));
+        } else if let Some(wait) = self.outstanding(&identity) {
+            self.show_banner(wait);
         } else {
             self.state.pending_flatline = Some(FlatlineRequest {
                 identity,
@@ -354,6 +358,18 @@ impl OpticScanner {
                 source_generation,
             });
         }
+    }
+
+    /// The banner explaining why `identity` has to wait. Live requests go one at a time, so
+    /// that none is carried out long after it was confirmed.
+    fn outstanding(&self, identity: &ProcessIdentity) -> Option<String> {
+        let live = identity.source == SourceKind::Live;
+        let earlier = self
+            .in_flight
+            .iter()
+            .find(|r| r.identity == *identity || (live && r.identity.source == SourceKind::Live))?;
+        let name = fit_text(&earlier.displayed_name, BANNER_NAME_WIDTH);
+        Some(format!("WAITING FOR {name} TO EXIT"))
     }
 
     fn cancel_confirmation(&mut self, reason: &str) {
@@ -811,7 +827,7 @@ mod tests {
         s.apply_report(&report(KillOutcome::Pending));
         s.handle(RequestFlatline);
         assert_eq!(s.state().pending_flatline, None);
-        assert_eq!(banner(&s), "ALREADY SENT: rustc (PID 4101)");
+        assert_eq!(banner(&s), "WAITING FOR rustc TO EXIT");
 
         // Switching away and back does not make the old signal unsent.
         s.reset_source();
@@ -823,6 +839,86 @@ mod tests {
         s.apply_report(&report(KillOutcome::StillRunning));
         s.handle(RequestFlatline);
         assert_eq!(s.state().pending_flatline, Some(rustc_request()));
+    }
+
+    /// Optic open on a live process, found through the finder.
+    fn sync_live(s: &mut OpticScanner, generation: u64, name: &str) {
+        s.sync(
+            &fixtures::snapshot(SourceKind::Live, generation, 0),
+            &CityState::default(),
+        );
+        s.handle(OpenFuzzySearch);
+        type_text(s, name);
+        s.handle(FuzzyConfirm);
+        assert_eq!(s.state().target.as_ref().unwrap().name, name);
+    }
+
+    #[test]
+    fn only_one_live_request_is_outstanding_even_across_a_trip_through_demo() {
+        let waiting = "WAITING FOR rustc TO EXIT";
+        let mut s = OpticScanner::default();
+        sync_live(&mut s, 1, "rustc");
+        s.handle(RequestFlatline);
+        let sent = s.handle(ConfirmFlatline).expect("first request");
+
+        sync_live(&mut s, 1, "dockerd");
+        s.handle(RequestFlatline);
+        assert_eq!(s.state().pending_flatline, None);
+        assert_eq!(banner(&s), waiting);
+
+        // The demo is not held up.
+        s.reset_source();
+        let mut demo = sample(0);
+        demo.source_generation = 2;
+        s.sync(&demo, &city());
+        s.handle(TargetNext);
+        s.handle(RequestFlatline);
+        assert!(s.handle(ConfirmFlatline).is_some());
+
+        s.reset_source();
+        sync_live(&mut s, 3, "dockerd");
+        s.handle(RequestFlatline);
+        assert_eq!(s.state().pending_flatline, None);
+        assert_eq!(banner(&s), waiting);
+
+        s.apply_report(&FlatlineReport {
+            request: sent,
+            outcome: KillOutcome::StillRunning,
+        });
+        s.handle(RequestFlatline);
+        assert!(s.handle(ConfirmFlatline).is_some());
+    }
+
+    #[test]
+    fn confirming_checks_again_for_an_outstanding_live_request() {
+        let mut s = OpticScanner::default();
+        sync_live(&mut s, 1, "dockerd");
+        s.handle(RequestFlatline);
+        assert!(s.state().pending_flatline.is_some());
+        s.in_flight.push(FlatlineRequest {
+            identity: fixtures::identity(SourceKind::Live, 4101),
+            ..rustc_request()
+        });
+        assert_eq!(s.handle(ConfirmFlatline), None);
+        assert_eq!(s.state().pending_flatline, None);
+        assert_eq!(banner(&s), "WAITING FOR rustc TO EXIT");
+    }
+
+    #[test]
+    fn a_sample_from_an_older_generation_is_ignored() {
+        let mut s = scanning();
+        let mut newer = sample(0);
+        newer.source_generation = GEN + 1;
+        s.sync(&newer, &city());
+        s.handle(TargetNext);
+        s.handle(RequestFlatline);
+        let before = s.state().clone();
+        s.sync(&sample(9), &CityState::default());
+        assert_eq!(*s.state(), before);
+        s.reset_source();
+        s.sync(&sample(10), &city());
+        s.handle(TargetNext);
+        assert_eq!(target(&s), None, "accepted after a reset");
     }
 
     #[test]
@@ -856,7 +952,7 @@ mod tests {
                 "PROTECTED: systemd service",
             ),
             (AlreadyExited, "ALREADY EXITED: rustc (PID 4101)"),
-            (IdentityChanged, "NOT SENT, PID REUSED: rustc (PID 4101)"),
+            (IdentityChanged, "NOT SENT, CHANGED: rustc (PID 4101)"),
             (
                 Unsupported {
                     reason: text("not here"),

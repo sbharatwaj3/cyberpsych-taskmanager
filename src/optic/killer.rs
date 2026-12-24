@@ -5,7 +5,7 @@
 
 use crate::contracts::*;
 use crate::platform::{PinnedProcess, PlatformError, ProcessBackend};
-use std::cell::OnceCell;
+use std::cell::{Cell, OnceCell};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
@@ -50,10 +50,10 @@ const LINUX_NAME_LEN: usize = 15;
 /// Longest single wait, so a shutdown is noticed quickly.
 const OBSERVE_SLICE: Duration = Duration::from_millis(100);
 
-const QUEUE_LEN: usize = 4;
+const DEMO_QUEUE_LEN: usize = 4;
 
 thread_local! {
-    /// Set on the action worker's thread. `ProcessTerminator` has no cancellation argument,
+    /// Set on the action worker's threads. `ProcessTerminator` has no cancellation argument,
     /// so this is how a running observation learns that the worker is being dropped.
     static SHUTDOWN: OnceCell<Arc<AtomicBool>> = const { OnceCell::new() };
 }
@@ -133,10 +133,15 @@ impl LiveTerminator {
         let pinned = self.backend.open(target.pid)?;
         let verify = || {
             let now = pinned.identity()?;
-            if now.creation == creation && now.owner == *owner {
-                Ok(())
-            } else {
-                Err(KillOutcome::IdentityChanged)
+            if now.creation != creation || now.owner != *owner {
+                return Err(KillOutcome::IdentityChanged);
+            }
+            match pinned.current_name()? {
+                Some(name) if is_protected_name(&name) => {
+                    Err(protected("system or session process"))
+                }
+                Some(name) if name != request.displayed_name => Err(KillOutcome::IdentityChanged),
+                _ => Ok(()),
             }
         };
         verify()?;
@@ -146,6 +151,11 @@ impl LiveTerminator {
             Err(_) => return Err(protected("protection status unreadable")),
         }
         verify()?;
+        if shutting_down() {
+            return Err(KillOutcome::Failed {
+                error: "shutting down, not sent".into(),
+            });
+        }
         pinned.terminate()?;
         Ok(pinned)
     }
@@ -212,45 +222,62 @@ impl ProcessTerminator for DemoTerminator {
     }
 }
 
-/// Runs terminators off the UI thread and routes by `request.identity.source`.
+/// Runs terminators off the UI thread and routes by `request.identity.source`. Each source has
+/// its own thread, so the demo stays usable while a live target is being observed.
 pub struct ActionWorker {
-    requests: SyncSender<FlatlineRequest>,
+    live: SyncSender<FlatlineRequest>,
+    demo: SyncSender<FlatlineRequest>,
     reports: Receiver<FlatlineReport>,
+    /// From `submit` until `try_report` hands out the final outcome. A second live request is
+    /// refused meanwhile: queued, it would fire long after the user confirmed it.
+    live_outstanding: Cell<bool>,
     shutdown: Arc<AtomicBool>,
 }
 
 impl ActionWorker {
     pub fn spawn(live: Box<dyn ProcessTerminator>, demo: Box<dyn ProcessTerminator>) -> Self {
-        let (requests, inbox) = sync_channel(QUEUE_LEN);
-        // Two reports per request. A full channel makes the worker wait for the UI, or fail
-        // at once when the UI is gone.
-        let (outbox, reports) = sync_channel(2 * QUEUE_LEN);
+        // A full channel makes the workers wait for the UI, or fail at once when it is gone.
+        let (outbox, reports) = sync_channel(2 * DEMO_QUEUE_LEN);
         let shutdown = Arc::new(AtomicBool::new(false));
-        let flag = shutdown.clone();
-        // If the OS refuses a thread, the closure is dropped with `inbox` and `submit`
-        // returns false from then on.
-        let _ = std::thread::Builder::new()
-            .name("flatline".into())
-            .spawn(move || {
-                SHUTDOWN.with(|s| s.set(flag)).ok();
-                run(&inbox, &outbox, live, demo);
-            });
         Self {
-            requests,
+            live: spawn_lane("flatline-live", 1, live, outbox.clone(), shutdown.clone()),
+            demo: spawn_lane(
+                "flatline-demo",
+                DEMO_QUEUE_LEN,
+                demo,
+                outbox,
+                shutdown.clone(),
+            ),
             reports,
+            live_outstanding: Cell::new(false),
             shutdown,
         }
     }
 
-    /// Never blocks. False when the bounded queue is full or the worker is gone; the request
-    /// was then not and will not be executed.
+    /// Never blocks. False when another live request is outstanding, the bounded queue is full
+    /// or the worker is gone; the request was then not and will not be executed.
     pub fn submit(&self, request: FlatlineRequest) -> bool {
-        self.requests.try_send(request).is_ok()
+        match request.identity.source {
+            SourceKind::Demo => self.demo.try_send(request).is_ok(),
+            SourceKind::Live => {
+                let sent = !self.live_outstanding.get() && self.live.try_send(request).is_ok();
+                if sent {
+                    self.live_outstanding.set(true);
+                }
+                sent
+            }
+        }
     }
 
     /// Never blocks.
     pub fn try_report(&self) -> Option<FlatlineReport> {
-        self.reports.try_recv().ok()
+        let report = self.reports.try_recv().ok()?;
+        if report.request.identity.source == SourceKind::Live
+            && report.outcome != KillOutcome::Pending
+        {
+            self.live_outstanding.set(false);
+        }
+        Some(report)
     }
 }
 
@@ -261,40 +288,55 @@ impl Drop for ActionWorker {
     }
 }
 
+fn spawn_lane(
+    name: &str,
+    queue_len: usize,
+    mut terminator: Box<dyn ProcessTerminator>,
+    outbox: SyncSender<FlatlineReport>,
+    shutdown: Arc<AtomicBool>,
+) -> SyncSender<FlatlineRequest> {
+    let (requests, inbox) = sync_channel(queue_len);
+    // If the OS refuses a thread, the closure is dropped with `inbox` and `submit` returns
+    // false from then on.
+    let _ = std::thread::Builder::new()
+        .name(name.into())
+        .spawn(move || {
+            SHUTDOWN.with(|s| s.set(shutdown)).ok();
+            for request in inbox {
+                // The channel still hands out queued requests after the sender is dropped.
+                if shutting_down() {
+                    return;
+                }
+                run(&mut *terminator, &request, &outbox);
+            }
+        });
+    requests
+}
+
+/// Always ends with a final outcome, even if the terminator panics or gives none.
 fn run(
-    inbox: &Receiver<FlatlineRequest>,
+    terminator: &mut dyn ProcessTerminator,
+    request: &FlatlineRequest,
     outbox: &SyncSender<FlatlineReport>,
-    mut live: Box<dyn ProcessTerminator>,
-    mut demo: Box<dyn ProcessTerminator>,
 ) {
-    for request in inbox {
-        // The channel still hands out queued requests after the sender is dropped.
-        if shutting_down() {
-            return;
-        }
-        let terminator = match request.identity.source {
-            SourceKind::Live => &mut live,
-            SourceKind::Demo => &mut demo,
-        };
-        let report = |outcome| {
-            // Fails only when the UI is gone and nobody is left to tell.
-            let _ = outbox.send(FlatlineReport {
-                request: request.clone(),
-                outcome,
-            });
-        };
-        let mut finished = false;
-        let result = catch_unwind(AssertUnwindSafe(|| {
-            terminator.terminate(&request, &mut |outcome| {
-                finished |= outcome != KillOutcome::Pending;
-                report(outcome);
-            });
-        }));
-        if result.is_err() && !finished {
-            report(KillOutcome::Failed {
-                error: "termination worker crashed".into(),
-            });
-        }
+    let report = |outcome| {
+        // Fails only when the UI is gone and nobody is left to tell.
+        let _ = outbox.send(FlatlineReport {
+            request: request.clone(),
+            outcome,
+        });
+    };
+    let mut finished = false;
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        terminator.terminate(request, &mut |outcome| {
+            finished |= outcome != KillOutcome::Pending;
+            report(outcome);
+        });
+    }));
+    if !finished {
+        report(KillOutcome::Failed {
+            error: "termination worker crashed".into(),
+        });
     }
 }
 
@@ -319,6 +361,9 @@ mod tests {
         open: Result<(), PlatformError>,
         /// Answers for the first and the second read.
         identity: [Result<NativeIdentity, PlatformError>; 2],
+        name: [Result<Option<String>, PlatformError>; 2],
+        /// Raised during the second name read, after the last check has started.
+        shutdown: Option<Arc<AtomicBool>>,
         protection: Result<Option<String>, PlatformError>,
         terminate: Result<(), PlatformError>,
         exit: Result<bool, PlatformError>,
@@ -342,6 +387,8 @@ mod tests {
                 lineage: vec![10, 20],
                 open: Ok(()),
                 identity: [Ok(native()), Ok(native())],
+                name: [Ok(Some("rustc".into())), Ok(Some("rustc".into()))],
+                shutdown: None,
                 protection: Ok(None),
                 terminate: Ok(()),
                 exit: Ok(true),
@@ -351,8 +398,11 @@ mod tests {
     }
 
     impl Fake {
-        fn call(&self, name: &'static str) {
-            self.log.lock().unwrap().push(name);
+        /// Returns how often the same call was made before.
+        fn call(&self, name: &'static str) -> usize {
+            let mut log = self.log.lock().unwrap();
+            log.push(name);
+            log.iter().filter(|c| **c == name).count() - 1
         }
     }
 
@@ -375,11 +425,14 @@ mod tests {
 
     impl PinnedProcess for FakePinned {
         fn identity(&self) -> Result<NativeIdentity, PlatformError> {
-            let reads = self.0.log.lock().unwrap();
-            let earlier = reads.iter().filter(|c| **c == "identity").count();
-            drop(reads);
-            self.0.call("identity");
-            self.0.identity[earlier].clone()
+            self.0.identity[self.0.call("identity")].clone()
+        }
+        fn current_name(&self) -> Result<Option<String>, PlatformError> {
+            let earlier = self.0.call("name");
+            if let (1, Some(flag)) = (earlier, &self.0.shutdown) {
+                flag.store(true, Ordering::Relaxed);
+            }
+            self.0.name[earlier].clone()
         }
         fn protection(&self) -> Result<Option<String>, PlatformError> {
             self.0.call("protection");
@@ -439,7 +492,15 @@ mod tests {
         assert_eq!(outcomes, [KillOutcome::Pending, KillOutcome::Flatlined]);
         assert_eq!(
             calls,
-            ["open", "identity", "protection", "identity", "terminate"]
+            [
+                "open",
+                "identity",
+                "name",
+                "protection",
+                "identity",
+                "name",
+                "terminate"
+            ]
         );
     }
 
@@ -569,7 +630,12 @@ mod tests {
             "my-explorer.exe",
             "gnome",
         ] {
-            let (outcomes, _) = run(&Fake::default(), &named(name));
+            // Windows has no `exec`, so there is no live name to compare.
+            let fake = Fake {
+                name: [Ok(None), Ok(None)],
+                ..Fake::default()
+            };
+            let (outcomes, _) = run(&fake, &named(name));
             assert_eq!(outcomes.last(), Some(&KillOutcome::Flatlined), "{name}");
         }
     }
@@ -633,6 +699,55 @@ mod tests {
         let (outcomes, calls) = run(&open(Unsupported), &request(SourceKind::Live));
         assert!(matches!(outcomes[..], [KillOutcome::Unsupported { .. }]));
         assert_eq!(calls, ["open"]);
+    }
+
+    /// `exec` keeps PID, creation stamp and owner.
+    #[test]
+    fn a_program_replaced_by_exec_is_never_signalled() {
+        let same = || Ok(Some("rustc".to_owned()));
+        let now = |name: &str| Ok(Some(name.to_owned()));
+        let denied = || Err(PlatformError::AccessDenied);
+        let changed = |o: &[KillOutcome]| matches!(o, [KillOutcome::IdentityChanged]);
+        let refused = |o: &[KillOutcome]| matches!(o, [KillOutcome::PermissionDenied]);
+        type Check<'a> = &'a dyn Fn(&[KillOutcome]) -> bool;
+        let cases: [(_, Check); 6] = [
+            ([now("sleep"), same()], &changed),
+            ([same(), now("sleep")], &changed),
+            ([now("GNOME-Shell"), same()], &is_protected),
+            ([same(), now("systemd")], &is_protected),
+            ([denied(), same()], &refused),
+            ([same(), denied()], &refused),
+        ];
+        for (name, expected) in cases {
+            let fake = Fake {
+                name,
+                ..Fake::default()
+            };
+            let (outcomes, calls) = run(&fake, &request(SourceKind::Live));
+            assert!(expected(&outcomes), "{:?}: {outcomes:?}", fake.name);
+            assert!(!calls.contains(&"terminate"), "{:?}", fake.name);
+        }
+    }
+
+    #[test]
+    fn a_shutdown_during_the_checks_stops_the_signal() {
+        let flag = Arc::new(AtomicBool::new(false));
+        let fake = Fake {
+            shutdown: Some(flag.clone()),
+            ..Fake::default()
+        };
+        // Its own thread, because the flag stays installed for the life of the thread.
+        let (outcomes, calls) = std::thread::spawn(move || {
+            SHUTDOWN.with(|s| s.set(flag)).unwrap();
+            run(&fake, &request(SourceKind::Live))
+        })
+        .join()
+        .unwrap();
+        assert!(
+            matches!(outcomes[..], [KillOutcome::Failed { .. }]),
+            "{outcomes:?}"
+        );
+        assert_eq!(calls.last(), Some(&"name"), "{calls:?}");
     }
 
     #[test]
@@ -731,7 +846,6 @@ mod tests {
         };
         let worker = worker(&fake, LONG, &DemoKillSwitch::default());
         assert!(worker.submit(request(SourceKind::Live)));
-        assert!(worker.submit(request(SourceKind::Live)));
         assert_eq!(next_report(&worker).outcome, KillOutcome::Pending);
 
         let start = Instant::now();
@@ -748,7 +862,7 @@ mod tests {
         );
         let calls = fake.log.lock().unwrap();
         let signals = calls.iter().filter(|c| **c == "terminate").count();
-        assert_eq!(signals, 1, "a queued request ran after shutdown");
+        assert_eq!(signals, 1);
     }
 
     /// Announces each request, then holds the worker until told to go on.
@@ -763,23 +877,65 @@ mod tests {
     }
 
     #[test]
-    fn the_queue_holds_four_and_refuses_the_fifth_without_blocking() {
+    fn a_live_request_never_waits_behind_another_and_demo_stays_usable() {
         let ((started, on_start), (go, gate)) = (channel(), channel());
         let worker = ActionWorker::spawn(
             Box::new(Gate(started, gate)),
             Box::new(DemoTerminator::new(DemoKillSwitch::default())),
         );
         assert!(worker.submit(request(SourceKind::Live)));
+        assert!(!worker.submit(request(SourceKind::Live)), "not started yet");
+        on_start.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(!worker.submit(request(SourceKind::Live)), "being observed");
+
+        assert!(worker.submit(request(SourceKind::Demo)));
+        assert_eq!(next_report(&worker).request, request(SourceKind::Demo));
+        assert_eq!(next_report(&worker).outcome, KillOutcome::Flatlined);
+        assert!(!worker.submit(request(SourceKind::Live)), "demo freed it");
+
+        drop(go);
+        assert_eq!(next_report(&worker).request, request(SourceKind::Live));
+        assert_eq!(on_start.try_iter().count(), 0, "a refused request ran");
+        assert!(worker.submit(request(SourceKind::Live)));
+        assert_eq!(next_report(&worker).outcome, KillOutcome::Flatlined);
+    }
+
+    #[test]
+    fn a_full_queue_refuses_and_a_dropped_worker_runs_nothing_more() {
+        let ((started, on_start), (go, gate)) = (channel(), channel());
+        let worker = ActionWorker::spawn(Box::new(Panics), Box::new(Gate(started, gate)));
+        assert!(worker.submit(request(SourceKind::Demo)));
         on_start.recv_timeout(Duration::from_secs(5)).unwrap();
         for _ in 0..4 {
-            assert!(worker.submit(request(SourceKind::Live)));
+            assert!(worker.submit(request(SourceKind::Demo)));
         }
-        assert!(!worker.submit(request(SourceKind::Live)));
+        assert!(!worker.submit(request(SourceKind::Demo)));
+        drop(worker);
         drop(go);
-        for _ in 0..5 {
-            assert_eq!(next_report(&worker).outcome, KillOutcome::Flatlined);
+        assert_eq!(
+            on_start.recv_timeout(Duration::from_secs(2)),
+            Err(RecvTimeoutError::Disconnected),
+            "a queued request ran after shutdown"
+        );
+    }
+
+    /// Breaks the contract by never giving a final outcome.
+    struct Silent;
+
+    impl ProcessTerminator for Silent {
+        fn terminate(&mut self, _: &FlatlineRequest, _: &mut dyn FnMut(KillOutcome)) {}
+    }
+
+    #[test]
+    fn a_missing_outcome_does_not_lock_out_later_requests() {
+        let worker = ActionWorker::spawn(Box::new(Silent), Box::new(Silent));
+        for _ in 0..2 {
+            assert!(worker.submit(request(SourceKind::Live)));
+            assert!(matches!(
+                next_report(&worker).outcome,
+                KillOutcome::Failed { .. }
+            ));
         }
-        assert_eq!(on_start.try_iter().count(), 4, "the refused request ran");
     }
 
     struct Panics;
@@ -828,11 +984,13 @@ mod tests {
             .spawn()
             .expect("spawn disposable child");
         let id = crate::platform::probe(child.id()).expect("probe child");
-        // CI runners may themselves run as a service, and so does everything they start.
-        let service = OsBackend
-            .open(child.id())
-            .and_then(|p| p.protection())
-            .expect("protection of own child");
+        // The parent may resume just before `exec` has renamed the child.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while crate::platform::current_name(child.id()).is_some_and(|now| now != name)
+            && Instant::now() < deadline
+        {
+            std::thread::yield_now();
+        }
         let request = FlatlineRequest {
             identity: ProcessIdentity {
                 source: SourceKind::Live,
@@ -850,13 +1008,7 @@ mod tests {
         // Never leaves the child behind, whatever happened above.
         let _ = child.kill();
         child.wait().expect("reap child");
-        let expected = match &service {
-            Some(reason) => vec![KillOutcome::Protected {
-                reason: reason.clone(),
-            }],
-            None => vec![KillOutcome::Pending, KillOutcome::Flatlined],
-        };
-        assert_eq!(outcomes, expected);
-        assert_eq!(survived, service.is_some());
+        assert_eq!(outcomes, [KillOutcome::Pending, KillOutcome::Flatlined]);
+        assert!(!survived);
     }
 }
