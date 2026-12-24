@@ -1,7 +1,8 @@
 use crate::contracts::*;
 use crate::platform;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
+use std::path::Path;
 use std::time::{Duration, Instant};
 use sysinfo::{
     DiskRefreshKind, Disks, MINIMUM_CPU_UPDATE_INTERVAL, Networks, Process, ProcessRefreshKind,
@@ -51,10 +52,37 @@ impl DeviceRates {
     }
 }
 
+/// Whether sysinfo's per-process CPU figure is a rate yet, given how many refreshes at least
+/// [`MINIMUM_CPU_UPDATE_INTERVAL`] apart have followed the first sighting. On Windows the first
+/// sighting stores no baseline, so the next figure is an average since boot.
+fn has_cpu_baseline(refreshes: u32, windows: bool) -> bool {
+    refreshes >= if windows { 2 } else { 1 }
+}
+
+/// Bridges, veth pairs and tunnels repeat traffic that a hardware interface also carries, so
+/// they count only where there is no hardware interface (containers).
+fn without_repeated_traffic(
+    interfaces: Vec<(String, bool, [u64; 2])>,
+) -> HashMap<String, [u64; 2]> {
+    let any_hardware = interfaces.iter().any(|i| i.1);
+    interfaces
+        .into_iter()
+        .filter(|(_, hardware, _)| *hardware || !any_hardware)
+        .map(|(name, _, total)| (name, total))
+        .collect()
+}
+
+/// macOS gives every volume the counters of the physical disk below it.
+fn drop_shared_counters(volumes: &mut Vec<(String, [u64; 2])>) {
+    let mut seen = HashSet::new();
+    volumes.retain(|(_, total)| seen.insert(*total));
+}
+
 /// What is looked up once per process instance and what carries over between its samples.
 struct Known {
     native: Option<platform::NativeIdentity>,
     disk_readable: bool,
+    cpu_refreshes: u32,
     disk: [RateCounter; 2],
 }
 
@@ -70,6 +98,7 @@ impl Known {
         Self {
             native,
             disk_readable,
+            cpu_refreshes: 0,
             disk: Default::default(),
         }
     }
@@ -88,6 +117,7 @@ pub struct LiveTelemetrySource {
     disk_rates: DeviceRates,
     gpu: Option<gpu::Sensor>,
     /// Keyed by PID and start time in seconds. Rebuilt from the running processes each sample.
+    // shortcut: after fast PID reuse the old name and identity can linger together. That is safe because the terminator compares creation and refuses; re-probing alone would pair the old name with the new process.
     known: HashMap<(u32, u64), Known>,
 }
 
@@ -183,8 +213,10 @@ impl LiveTelemetrySource {
             }
             let key = (pid, process.start_time());
             let seen_before = previous.remove(&key);
-            let cpu_ready = cpu_ready && seen_before.is_some();
+            let refreshed = seen_before.is_some() && elapsed >= MINIMUM_CPU_UPDATE_INTERVAL;
             let mut known = seen_before.unwrap_or_else(|| Known::look_up(pid));
+            known.cpu_refreshes += u32::from(refreshed);
+            let cpu_ready = cpu_ready && has_cpu_baseline(known.cpu_refreshes, cfg!(windows));
             let sample = process_sample(pid, process, &mut known, cpu_ready, elapsed);
             snapshot.processes.push(sample);
             self.known.insert(key, known);
@@ -198,16 +230,22 @@ impl LiveTelemetrySource {
             return [None, None];
         };
         networks.refresh(true);
-        let totals = networks
+        let interfaces = networks
             .iter()
             // Loopback never leaves the machine; sysinfo already omits it on Windows.
             .filter(|(name, _)| !matches!(name.to_str(), Some("lo" | "lo0")))
             .map(|(name, data)| {
+                let hardware = cfg!(target_os = "linux")
+                    && Path::new("/sys/class/net")
+                        .join(name)
+                        .join("device")
+                        .exists();
                 let total = [data.total_received(), data.total_transmitted()];
-                (name.to_string_lossy().into_owned(), total)
+                (name.to_string_lossy().into_owned(), hardware, total)
             })
             .collect();
-        self.network_rates.update(totals, elapsed)
+        self.network_rates
+            .update(without_repeated_traffic(interfaces), elapsed)
     }
 
     /// System-wide I/O from each mounted volume's cumulative counters. Where the OS exposes
@@ -218,7 +256,7 @@ impl LiveTelemetrySource {
             return [None, None];
         };
         disks.refresh_specifics(true, DiskRefreshKind::nothing().with_io_usage());
-        let totals = disks
+        let mut volumes: Vec<_> = disks
             .iter()
             .filter_map(|disk| {
                 let usage = disk.usage();
@@ -237,7 +275,11 @@ impl LiveTelemetrySource {
                 Some((key.to_string_lossy().into_owned(), total))
             })
             .collect();
-        self.disk_rates.update(totals, elapsed)
+        if cfg!(target_os = "macos") {
+            drop_shared_counters(&mut volumes);
+        }
+        self.disk_rates
+            .update(volumes.into_iter().collect(), elapsed)
     }
 }
 
@@ -397,6 +439,48 @@ mod tests {
         assert!(rates.0.is_empty(), "removed devices are forgotten");
     }
 
+    #[test]
+    fn windows_process_cpu_waits_for_a_real_baseline() {
+        let ready = |windows| [0, 1, 2, 3].map(|n| has_cpu_baseline(n, windows));
+        assert_eq!(ready(false), [false, true, true, true]);
+        assert_eq!(ready(true), [false, false, true, true]);
+    }
+
+    #[test]
+    fn only_hardware_interfaces_count_unless_there_are_none() {
+        let interface = |name: &str, hardware| (name.to_string(), hardware, [10, 5]);
+        let names = |interfaces| {
+            let mut names: Vec<_> = without_repeated_traffic(interfaces).into_keys().collect();
+            names.sort();
+            names
+        };
+        let mut host = vec![
+            interface("docker0", false),
+            interface("eth0", true),
+            interface("tun0", false),
+            interface("wlan0", true),
+        ];
+        assert_eq!(names(host.clone()), ["eth0", "wlan0"]);
+        host.retain(|i| !i.1);
+        assert_eq!(names(host), ["docker0", "tun0"]);
+        assert!(names(vec![]).is_empty());
+    }
+
+    #[test]
+    fn volumes_on_one_physical_disk_count_once() {
+        let volume = |name: &str, total| (name.to_string(), total);
+        let mut volumes = vec![
+            volume("system", [900, 40]),
+            volume("usb", [900, 41]),
+            volume("data", [900, 40]),
+        ];
+        drop_shared_counters(&mut volumes);
+        assert_eq!(
+            volumes,
+            [volume("system", [900, 40]), volume("usb", [900, 41])]
+        );
+    }
+
     #[cfg(any(windows, target_os = "linux"))]
     #[test]
     fn live_samples_warm_up_then_report_this_process() {
@@ -429,7 +513,8 @@ mod tests {
         let native = platform::probe(pid).expect("own identity is readable");
         assert_eq!(me.identity.creation_id, Some(native.creation));
         assert_eq!(me.identity.owner_id, Some(native.owner));
-        assert!(me.cpu_percent.is_some() && me.memory_bytes > 0);
+        assert_eq!(me.cpu_percent.is_some(), !cfg!(windows), "needs a baseline");
+        assert!(me.memory_bytes > 0);
         assert!(me.disk_read_bytes_per_sec.is_some());
         let exe = std::env::current_exe().unwrap();
         assert_eq!(me.exe_path.as_deref(), exe.to_str());
@@ -445,7 +530,10 @@ mod tests {
         assert_eq!(resumed.net_rx_bytes_per_sec, None);
         assert_eq!(resumed.disk_read_bytes_per_sec, None);
         assert!(resumed.processes.iter().all(|p| p.cpu_percent.is_none()));
-        assert!(source.sample_after(SECOND).cpu_total_percent.is_some());
+        let warm = source.sample_after(SECOND);
+        assert!(warm.cpu_total_percent.is_some());
+        let me = warm.processes.iter().find(|p| p.identity.pid == pid);
+        assert!(me.is_some_and(|p| p.cpu_percent.is_some()));
     }
 
     /// Review focus 1 and 5: hostile names, and state for exited processes.
