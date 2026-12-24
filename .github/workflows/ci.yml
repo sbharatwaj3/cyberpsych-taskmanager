@@ -28,3 +28,16 @@ jobs:
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked --all-targets
       - run: cargo build --locked --release
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - if: runner.os == 'Windows'
+        run: pip install pywinpty && python scripts/smoke.py target/release/cyberpsych.exe
+      - if: runner.os != 'Windows'
+        run: python scripts/smoke.py target/release/cyberpsych
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cyberpsych-${{ runner.os }}
+          path: |
+            target/release/cyberpsych
+            target/release/cyberpsych.exe
