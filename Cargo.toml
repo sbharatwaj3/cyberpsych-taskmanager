@@ -11,7 +11,7 @@ clap = { version = "4", features = ["derive"] }
 rand = "0.8"
 rand_chacha = "0.3"
 ratatui = "0.30"
-sysinfo = "0.40.5"
+sysinfo = { version = "0.40.5", default-features = false, features = ["system", "disk", "network"] }
 unicode-segmentation = "1.14.0"
 unicode-width = "0.2"
 
