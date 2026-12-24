@@ -33,6 +33,7 @@ fn to_ascii(cell: &mut Cell) {
     let symbol = cell.symbol().chars().next().unwrap_or(' ');
     let stand_in = match symbol {
         '▀' => return half_block(cell),
+        '█' => '_', // the finder's cursor
         '░' => ':',
         '▒' => '%',
         '▓' => '#',

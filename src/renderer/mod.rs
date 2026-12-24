@@ -15,7 +15,7 @@ use ratatui::style::{Color, Modifier, Style};
 
 /// Everything that flickers changes on this one clock, so effects never add up to more
 /// than three changes per second in the same place.
-const TICK_MS: u64 = 333;
+const TICK_MS: u64 = 334;
 
 pub fn draw(frame: &mut Frame, view: &RenderView) {
     let area = frame.area();
