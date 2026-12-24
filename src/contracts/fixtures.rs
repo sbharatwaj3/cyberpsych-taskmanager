@@ -140,7 +140,7 @@ pub fn city(width: u16, height: u16, tier: PsychosisTier) -> CityState {
                     slot_index: i,
                     identity: p.identity.clone(),
                     label: p.name.to_uppercase(),
-                    load_percent: p.cpu_percent.unwrap_or(0.0),
+                    load_percent: p.cpu_percent,
                     is_spiking: i == 0,
                     blackout_remaining_ms: 0,
                 }),

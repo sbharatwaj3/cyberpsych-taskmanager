@@ -439,9 +439,13 @@ fn billboards_show_name_and_load() {
     assert_has(&shown, &["RUSTC 244%", "CHROME 38%", "NEURAL_… 28%"]);
     assert!(!shown.contains("[01]"));
 
-    scene.status.phase = SamplePhase::Warmup;
+    scene.city.buildings[1]
+        .billboard
+        .as_mut()
+        .unwrap()
+        .load_percent = None;
     let sign = text(&scene.draw(80, 24), scene.sign_area(1));
-    assert!(sign.contains("CHROME") && !sign.contains('%'), "{sign}");
+    assert!(sign.contains("CHROME --") && !sign.contains('%'), "{sign}");
 }
 
 #[test]
@@ -528,7 +532,7 @@ fn reticle_never_covers_the_sign_it_frames() {
     let host = &mut scene.city.buildings[3];
     (host.x, host.width, host.height_px) = (67, 11, 38);
     let sign = host.billboard.as_mut().unwrap();
-    (sign.label, sign.load_percent) = ("RED_CIRCUIT".into(), 952.0);
+    (sign.label, sign.load_percent) = ("RED_CIRCUIT".into(), Some(952.0));
     assert_has(&all(&scene.draw(80, 24)), &["RED_C… 952%"]);
 }
 

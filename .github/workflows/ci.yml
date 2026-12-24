@@ -8,6 +8,12 @@ concurrency:
   group: ${{ github.ref }}
   cancel-in-progress: true
 jobs:
+  minimum-rust:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install 1.95 --profile minimal && cargo +1.95 check --locked
   verify:
     strategy:
       fail-fast: false
@@ -26,7 +32,14 @@ jobs:
           key: ${{ matrix.os }}-${{ hashFiles('Cargo.lock') }}
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
-      - run: cargo test --locked --all-targets
+      - if: runner.os != 'Linux'
+        run: cargo test --locked --all-targets
+      # The runner is a systemd service, whose children we rightly refuse to end. A scope of its
+      # own makes the disposable test child an ordinary user process.
+      - if: runner.os == 'Linux'
+        run: >
+          sudo -E systemd-run --scope --quiet --slice=user.slice --uid="$(id -u)" --gid="$(id -g)"
+          env "PATH=$PATH" "HOME=$HOME" cargo test --locked --all-targets
       - run: cargo build --locked --release
       - uses: actions/setup-python@v5
         with:

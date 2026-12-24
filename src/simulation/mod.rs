@@ -49,6 +49,8 @@ pub struct CitySimulation {
     /// What [`displayed`] eases towards.
     targets: [f32; 5],
     clock: Duration,
+    /// Like `clock`, but counts long steps in full.
+    unclamped: Duration,
     reduced_motion: bool,
 }
 
@@ -71,6 +73,7 @@ impl CitySimulation {
             particles: Particles::new(seed),
             targets: [0.0; 5],
             clock: Duration::ZERO,
+            unclamped: Duration::ZERO,
             reduced_motion: false,
         }
     }
@@ -150,13 +153,14 @@ impl CitySimulation {
 
     /// Steps animation by elapsed time. Never touches the EMA or any history.
     pub fn advance(&mut self, dt: Duration) {
+        // Blackouts last a fixed real time, so they see the whole step.
+        let before = self.unclamped.as_millis();
+        self.unclamped += dt;
+        let whole_ms = u16::try_from(self.unclamped.as_millis() - before).unwrap_or(u16::MAX);
+        skyline::advance_blackouts(&mut self.state.buildings, whole_ms);
         let dt = dt.min(MAX_STEP);
         self.clock += dt;
-        let elapsed_ms = self.clock.as_millis() as u64;
-        // At most MAX_STEP, rounded up.
-        let whole_ms = (elapsed_ms - self.state.elapsed_ms) as u16;
-        self.state.elapsed_ms = elapsed_ms;
-        skyline::advance_blackouts(&mut self.state.buildings, whole_ms);
+        self.state.elapsed_ms = self.clock.as_millis() as u64;
         if self.reduced_motion {
             return;
         }

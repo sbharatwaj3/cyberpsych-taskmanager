@@ -139,8 +139,9 @@ fn poll_loop(
             };
             *lock(&shared.latest) = Some(sample);
         }
-        // Keep the cadence, but after a stall start over instead of bursting to catch up.
-        due = (due + INTERVAL).max(Instant::now() + INTERVAL / 10);
+        // Keep the cadence, but after a stall start over instead of bursting to catch up. Half an
+        // interval also stays above the shortest gap over which CPU can be measured.
+        due = (due + INTERVAL).max(Instant::now() + INTERVAL / 2);
     }
 }
 

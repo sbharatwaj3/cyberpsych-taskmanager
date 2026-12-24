@@ -3,7 +3,7 @@ use cyberpsych::app::{App, Options};
 use cyberpsych::contracts::{TermCaps, ThemeId};
 use cyberpsych::optic::{ActionWorker, DemoTerminator, LiveTerminator};
 use cyberpsych::platform::OsBackend;
-use cyberpsych::terminal::TerminalGuard;
+use cyberpsych::terminal::{TerminalGuard, background_panic};
 use cyberpsych::worker::TelemetryWorker;
 use ratatui::crossterm::event::{self, Event};
 use std::io;
@@ -99,9 +99,8 @@ fn run(cli: &Cli) -> io::Result<()> {
         if let Some(sample) = worker.try_take() {
             app.on_sample(sample);
         } else if !worker.is_alive() {
-            return Err(io::Error::other(
-                "the telemetry worker stopped unexpectedly",
-            ));
+            let cause = background_panic().unwrap_or_default();
+            return Err(io::Error::other(format!("telemetry stopped: {cause}")));
         }
         app.frame(now, now - last);
         last = now;
@@ -112,22 +111,18 @@ fn run(cli: &Cli) -> io::Result<()> {
         } else {
             frame_time
         };
-        let deadline = now + interval;
-        loop {
-            if !event::poll(deadline.saturating_duration_since(Instant::now()))? {
-                break;
-            }
-            match event::read()? {
-                Event::Key(key) => app.on_key(key),
-                Event::Resize(..) => {}
-                _ => continue,
+        let mut deadline = now + interval;
+        while event::poll(deadline.saturating_duration_since(Instant::now()))? {
+            if let Event::Key(key) = event::read()? {
+                app.on_key(key, Instant::now());
             }
             if app.control() != control {
                 control = app.control();
                 worker.set_control(control);
             }
-            // Input shows on the next frame; while still, that frame should come right away.
-            if app.is_still() || app.should_quit() {
+            // While still, show input or a new size at the normal frame rate.
+            deadline = deadline.min(now + frame_time);
+            if app.should_quit() || Instant::now() >= deadline {
                 break;
             }
         }

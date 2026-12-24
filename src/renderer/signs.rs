@@ -74,13 +74,9 @@ fn sign(buf: &mut Buffer, rect: Rect, board: &Billboard, view: &RenderView) {
     fill(buf, rect, plain(palette.text_bright, panel));
 
     let width = usize::from(rect.width);
-    // Loads are placeholders until the first rates arrive.
-    let measured = view.status.phase != SamplePhase::Warmup;
-    let load = if measured {
-        format!(" {:.0}%", board.load_percent)
-    } else {
-        String::new()
-    };
+    let load = board
+        .load_percent
+        .map_or(" --".into(), |load| format!(" {load:.0}%"));
     // Only the name is ever shortened.
     let name = fit_text(&board.label, width.saturating_sub(load.width()));
     let used = name.width() + load.width();
@@ -91,11 +87,7 @@ fn sign(buf: &mut Buffer, rect: Rect, board: &Billboard, view: &RenderView) {
         .put(&name, bold(palette.text_bright, panel))
         .put(&load, bold(load_color, panel));
 
-    let lit = if measured {
-        (board.load_percent / 100.0 * width as f32).ceil() as usize
-    } else {
-        0
-    };
+    let lit = (board.load_percent.unwrap_or(0.0) / 100.0 * width as f32).ceil() as usize;
     let unlit = mix(panel, tube, 0.3);
     for (i, pos) in row(rect, 1).positions().enumerate() {
         buf[pos]

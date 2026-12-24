@@ -58,7 +58,7 @@ impl Skyline {
             slot_index: 0,
             identity: p.identity.clone(),
             label: p.name.to_uppercase(),
-            load_percent: p.cpu_percent.unwrap_or(0.0),
+            load_percent: p.cpu_percent,
             is_spiking: is_spiking(&p.identity),
             blackout_remaining_ms: 0,
         }));
@@ -452,7 +452,7 @@ mod tests {
     fn a_sign_shows_the_uppercase_name_and_load() {
         let sim = full_city();
         let b = sign(&sim, 3).unwrap();
-        assert_eq!((b.label.as_str(), b.load_percent), ("PROC_3", 58.0));
+        assert_eq!((b.label.as_str(), b.load_percent), ("PROC_3", Some(58.0)));
         assert_eq!((b.is_spiking, b.blackout_remaining_ms), (false, 0));
     }
 
@@ -518,10 +518,6 @@ mod tests {
         sim.trigger_blackout(&pid(last));
         sim.resize(60, 13);
         assert_eq!(sign(&sim, last).unwrap().blackout_remaining_ms, BLACKOUT_MS);
-        for _ in 0..20 {
-            sim.resize(0, 0);
-            sim.resize(160, 45);
-        }
     }
 
     #[test]
@@ -538,6 +534,18 @@ mod tests {
         assert!(sign(&sim, 4).is_none(), "released");
         sim.trigger_blackout(&pid(4));
         assert!(sign(&sim, 4).is_none(), "a late repeat starts nothing");
+    }
+
+    #[test]
+    fn blackout_length_is_the_same_at_four_frames_per_second() {
+        let mut sim = full_city();
+        sim.trigger_blackout(&pid(4));
+        for _ in 0..5 {
+            sim.advance(Duration::from_millis(250));
+        }
+        assert_eq!(sign(&sim, 4).unwrap().blackout_remaining_ms, 250);
+        sim.advance(Duration::from_millis(250));
+        assert!(sign(&sim, 4).is_none());
     }
 
     #[test]

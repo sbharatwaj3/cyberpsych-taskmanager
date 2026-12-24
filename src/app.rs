@@ -14,6 +14,9 @@ use std::time::{Duration, Instant};
 /// Without a fresh live sample for this long, data is stale and live actions are refused.
 pub const STALE_AFTER: Duration = Duration::from_secs(3);
 
+/// The same key again this soon counts as held down, not pressed twice.
+const KEY_REPEAT_GAP: Duration = Duration::from_millis(150);
+
 #[derive(Debug, Clone, Copy)]
 pub struct Options {
     pub demo: bool,
@@ -38,13 +41,12 @@ pub struct App {
     last_capture: Option<Instant>,
     phase: SamplePhase,
     mode: LayoutMode,
+    last_press: Option<(KeyCode, Instant)>,
     quit: bool,
 }
 
 impl App {
     pub fn new(options: Options, actions: ActionWorker) -> Self {
-        let mut simulation = CitySimulation::new(options.seed, 0, 0);
-        simulation.set_reduced_motion(options.reduced_motion);
         let kind = if options.demo {
             SourceKind::Demo
         } else {
@@ -58,7 +60,7 @@ impl App {
                 generation: GENERATION_STRIDE,
                 paused: false,
             },
-            simulation,
+            simulation: empty_city(&options, 0, 0),
             scanner: OpticScanner::default(),
             actions,
             snapshot: None,
@@ -67,6 +69,7 @@ impl App {
             last_capture: None,
             phase: SamplePhase::Warmup,
             mode: LayoutMode::TooSmall,
+            last_press: None,
             quit: false,
         }
     }
@@ -130,9 +133,6 @@ impl App {
 
     fn apply(&mut self, snapshot: Arc<SystemSnapshot>) {
         self.simulation.observe(&snapshot);
-        for identity in &snapshot.simulated_exits {
-            self.simulation.trigger_blackout(identity);
-        }
         self.scanner.sync(&snapshot, self.simulation.state());
         self.snapshot = Some(snapshot);
     }
@@ -163,7 +163,7 @@ impl App {
         if !self.control.paused {
             self.simulation.advance(dt);
         }
-        self.scanner.tick(dt, self.options.reduced_motion);
+        self.scanner.tick(dt, self.is_still());
     }
 
     fn refresh_permissions(&mut self) {
@@ -182,7 +182,16 @@ impl App {
             .set_actions_allowed(blocked.is_none(), blocked.unwrap_or_default());
     }
 
-    pub fn on_key(&mut self, key: KeyEvent) {
+    pub fn on_key(&mut self, mut key: KeyEvent, now: Instant) {
+        // Most terminals report a held key as rapid presses, never as `Repeat`.
+        if key.kind == KeyEventKind::Press {
+            let previous = self.last_press.replace((key.code, now));
+            if previous.is_some_and(|(code, at)| {
+                code == key.code && now.saturating_duration_since(at) < KEY_REPEAT_GAP
+            }) {
+                key.kind = KeyEventKind::Repeat;
+            }
+        }
         if let Some(action) = map_key(key, self.scanner.state(), self.mode) {
             self.perform(action);
         }
@@ -222,6 +231,9 @@ impl App {
             (self.control.generation / GENERATION_STRIDE + 1) * GENERATION_STRIDE;
         self.control.paused = false;
         self.snapshot = None;
+        // The old readings must not stand under the new label while the source starts.
+        let (width, height) = (self.city().width, self.city().height);
+        self.simulation = empty_city(&self.options, width, height);
         self.held = None;
         self.last_capture = None;
         self.phase = SamplePhase::Warmup;
@@ -249,6 +261,12 @@ impl App {
             },
         );
     }
+}
+
+fn empty_city(options: &Options, width: u16, height: u16) -> CitySimulation {
+    let mut city = CitySimulation::new(options.seed, width, height);
+    city.set_reduced_motion(options.reduced_motion);
+    city
 }
 
 /// Shown until the first sample brings the source's own label.

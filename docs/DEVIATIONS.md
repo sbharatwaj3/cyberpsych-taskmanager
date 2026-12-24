@@ -8,7 +8,7 @@ Where the build intentionally differs from `docs/superpowers/specs/cyberpsych-sp
 - **One live request at a time.** A request is watched for up to 10 seconds. With a queue, a second confirmed kill could fire late, even after switching to the demo. It is refused instead.
 - **Extra outcome `StillRunning`.** The spec had no result for a process that ignores `SIGTERM`. It is reported, and never retried.
 - **Longer protected list.** Terminal hosts and shell processes (Windows Terminal, conhost, explorer, common Linux terminals) were added. On Windows a terminal is often not an ancestor of what runs in it, so ancestry alone would miss it.
-- **A held key cannot confirm.** Key repeat moves and types, but never confirms, requests or toggles.
+- **A held key is not a second press.** Most terminals report a held key as rapid presses, so the same key within 150 ms counts as held: it moves and types, but does not confirm, request or toggle.
 - **`Shift+K` needs Optic Scan open,** because the inspector shows what you are about to end.
 - **At most 3 flashes per second,** the WCAG photosensitivity limit. The spec asked for "aggressive" flicker without a bound.
 

@@ -52,8 +52,8 @@ pub struct Billboard {
     pub identity: ProcessIdentity,
     /// Uppercase process name without the load figure. The renderer appends and truncates.
     pub label: String,
-    /// One-logical-core scale, so it can exceed 100.
-    pub load_percent: f32,
+    /// One-logical-core scale, so it can exceed 100. `None` until measured.
+    pub load_percent: Option<f32>,
     pub is_spiking: bool,
     /// Non-zero only after a confirmed exit. Counts down from [`BLACKOUT_MS`].
     pub blackout_remaining_ms: u16,

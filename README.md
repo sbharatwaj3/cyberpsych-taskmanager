@@ -14,7 +14,7 @@ Your machine as a neon city. A terminal system monitor whose live telemetry driv
 | Sky from indigo to violet to crimson | GPU temperature, or a CPU-based estimate labelled `PROXY` |
 | Shuttles on the street | Disk reads and writes |
 
-Four tiers follow a smoothed load index: **Baseline**, **Overclocked** (0.35), **Signal Bleed** (0.65) and **Neural Overload** (0.85). From Signal Bleed up, the header names the main cause and a process worth inspecting. It only ever suggests; nothing is selected or ended for you.
+Four tiers follow a smoothed load index: **Baseline**, **Overclocked** (0.35), **Signal Bleed** (0.65) and **Neural Overload** (0.85). From Signal Bleed up, the header names the main cause and brackets mark a process worth inspecting; at Neural Overload the header names it too. It only ever suggests; nothing is selected or ended for you.
 
 ## Install and run
 
@@ -41,7 +41,7 @@ Prebuilt binaries for Windows, Linux and macOS are attached to each [CI run](htt
 | `--reduced-motion` | No particles, glitches or slides; every reading stays |
 | `--ascii` | For fonts without block and Braille characters |
 
-True color is detected from `COLORTERM` or Windows Terminal. If your terminal supports it but the sky looks banded, run with `COLORTERM=truecolor`.
+On Windows true color is assumed. Elsewhere it is detected from `COLORTERM` or Windows Terminal; if your terminal supports it but the sky looks banded, run with `COLORTERM=truecolor`.
 
 ## Keys
 
@@ -73,7 +73,7 @@ On macOS the inspector is read-only, because there is no verified identity-bound
 - Load index = 0.30 CPU + 0.30 RAM + 0.25 thermal (45 °C to 85 °C) + 0.15 process spike, smoothed with α = 0.22 per sample.
 - After 3 seconds without a sample the header says `STALE` and live actions are refused.
 
-Known limits: on macOS, an idle process may keep showing its last CPU value (a `sysinfo` behaviour). On Windows, per-process disk figures include all file and device I/O.
+Known limits: on macOS, an idle process may keep showing its last CPU value (a `sysinfo` behaviour). On Windows, per-process disk figures include all file and device I/O. Ending CYBERPSYCH itself from outside (`kill`) skips the screen cleanup; run `reset` afterwards.
 
 ## Performance
 
@@ -89,6 +89,17 @@ Measured with a release build on WSL 2 (Ubuntu 26.04, Ryzen AI 9 465), 20 second
 | Live, 80x24, 30 FPS, **430 processes** | 3.3% |
 
 All but the last were taken with about 30 processes. Reading every process once a second dominates on a busy machine, so a typical desktop will be over the 2% design target. Native Windows and macOS are not measured.
+
+## What has been tested
+
+| Host | Automated tests | Real program in a terminal |
+| :-- | :-- | :-- |
+| WSL 2, Ubuntu 26.04 (no NVIDIA GPU) | yes | tmux: live, demo, all overlays, and ending a throwaway process through the UI |
+| Windows Server (GitHub Actions) | yes, including ending a throwaway process | ConPTY: live, demo, resize, quit |
+| Ubuntu (GitHub Actions) | yes, including ending a throwaway process | pty: live, demo, resize, quit |
+| macOS (GitHub Actions) | yes | pty: live, demo, resize, quit |
+
+Not tested: a Windows 11 desktop, Windows Terminal, macOS Terminal, or any machine with an NVIDIA GPU.
 
 ## Development
 

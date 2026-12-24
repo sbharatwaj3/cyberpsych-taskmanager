@@ -9,10 +9,18 @@ use ratatui::crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
 use std::io::{self, IsTerminal, stdout};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// True while the screen is ours. Whoever flips it back restores, so that happens once.
 static ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// Message of the latest background panic, held back while the screen is ours.
+static BACKGROUND_PANIC: Mutex<Option<String>> = Mutex::new(None);
+
+pub fn background_panic() -> Option<String> {
+    BACKGROUND_PANIC.lock().ok()?.take()
+}
 
 /// Restores the terminal when dropped.
 pub struct TerminalGuard {
@@ -62,10 +70,11 @@ fn install_panic_hook() {
         if std::thread::current().id() == ui_thread {
             restore();
         }
-        // A background panic while the UI is up is reported through its worker instead;
-        // printing here would corrupt the screen.
+        // Printing while the UI is up would corrupt the screen.
         if !ACTIVE.load(Ordering::SeqCst) {
             previous(info);
+        } else if let Ok(mut message) = BACKGROUND_PANIC.lock() {
+            *message = Some(info.to_string());
         }
     }));
 }

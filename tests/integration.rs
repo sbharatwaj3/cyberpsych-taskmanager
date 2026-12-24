@@ -93,9 +93,15 @@ impl Rig {
         self.run_frames(0.1);
     }
 
+    /// A deliberate press, well apart from the one before.
     fn press(&mut self, c: char) {
-        self.app
-            .on_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        self.now += Duration::from_millis(200);
+        self.key(c);
+    }
+
+    fn key(&mut self, c: char) {
+        let key = KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
+        self.app.on_key(key, self.now);
     }
 
     fn tier(&self) -> PsychosisTier {
@@ -239,10 +245,12 @@ fn a_live_confirmation_submits_exactly_once_whatever_is_pressed() {
     rig.live(0);
     rig.press(' ');
     rig.press('K');
-    rig.app.on_key(KeyEvent {
+    // Terminals that do report repeats; the others are covered by the next test.
+    let held = KeyEvent {
         kind: KeyEventKind::Repeat,
         ..KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE)
-    });
+    };
+    rig.app.on_key(held, rig.now);
     assert!(
         rig.app.optic().pending_flatline.is_some(),
         "a held key must not confirm"
@@ -325,6 +333,11 @@ fn a_mode_switch_isolates_both_sources() {
     assert_eq!(rig.app.control().kind, SourceKind::Demo);
     assert!(rig.app.control().generation > old);
     assert!(rig.app.optic().target.is_none());
+    let city = rig.app.city();
+    assert!(
+        city.buildings.iter().all(|b| b.billboard.is_none()),
+        "old signs remain"
+    );
     let before = rig.app.city().psychosis.clone();
     rig.feed(fixtures::overload_snapshot(SourceKind::Live, old, 6));
     rig.run_frames(0.2);
@@ -411,7 +424,7 @@ fn resizing_through_every_layout_never_panics() {
         }
     }
     let quit = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
-    rig.app.on_key(quit);
+    rig.app.on_key(quit, rig.now);
     assert!(rig.app.should_quit());
 }
 
@@ -431,4 +444,40 @@ fn warmup_and_missing_sensors_are_labelled_not_zeroed() {
     rig.feed(s);
     rig.run_frames(0.1);
     assert!(rig.screen().contains("PROXY"), "{}", rig.screen());
+}
+
+/// Without the kitty protocol a held key arrives as a stream of ordinary presses.
+#[test]
+fn holding_a_key_toggles_once_and_cannot_confirm() {
+    let mut rig = Rig::new(false, (100, 30), 15);
+    rig.live(0);
+    let hold = |rig: &mut Rig, c| {
+        rig.press(c);
+        for _ in 0..30 {
+            rig.now += Duration::from_millis(33);
+            rig.key(c);
+        }
+    };
+    hold(&mut rig, 'p');
+    assert!(rig.app.control().paused);
+    rig.press('p');
+    rig.live(1);
+    rig.press(' ');
+    rig.press('K');
+    rig.now += Duration::from_millis(33);
+    assert!(rig.app.optic().pending_flatline.is_some());
+    hold(&mut rig, 'K');
+    assert!(rig.app.optic().pending_flatline.is_some());
+    assert_eq!(rig.live_calls.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn an_unmeasured_process_shows_dashes_instead_of_zero() {
+    let mut rig = Rig::new(false, (160, 48), 15);
+    let mut s = fixtures::snapshot(SourceKind::Live, rig.app.control().generation, 0);
+    s.processes[1].cpu_percent = None;
+    s.processes[1].name = "newcomer".into();
+    rig.feed(s);
+    rig.run_frames(0.1);
+    assert!(rig.screen().contains("NEWCOMER --"), "{}", rig.screen());
 }

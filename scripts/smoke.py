@@ -10,6 +10,7 @@ import threading
 import time
 
 BINARY = os.path.abspath(sys.argv[1])
+LINUX = sys.platform == "linux"
 output = []
 
 
@@ -29,7 +30,7 @@ if os.name == "nt":
 
     def start(args):
         p = PtyProcess.spawn([BINARY, *args], dimensions=(24, 80))
-        return (lambda: p.read(65536)), p.write, p.setwinsize, p.wait
+        return (lambda: p.read(65536)), p.write, p.setwinsize, p.wait, None
 else:
     import fcntl
     import pty
@@ -51,18 +52,21 @@ else:
             (lambda s: os.write(fd, s.encode())),
             resize,
             (lambda: os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])),
+            # Only Linux lets the controlling side read the line settings after the exit.
+            (lambda: not termios.tcgetattr(fd)[3] & termios.ICANON) if LINUX else None,
         )
 
 
 def session(name, args, steps, quit_key):
     output.clear()
-    read, write, resize, wait = start(args)
+    read, write, resize, wait, is_raw = start(args)
     reader = threading.Thread(target=pump, args=(read,), daemon=True)
     reader.start()
     time.sleep(2.5)
     for step in steps:
         resize(*step) if isinstance(step, tuple) else write(step)
         time.sleep(1.2)
+    raw_while_running = is_raw is None or is_raw()
     write(quit_key)
     code = [None]
     waiter = threading.Thread(target=lambda: code.__setitem__(0, wait()), daemon=True)
@@ -72,6 +76,7 @@ def session(name, args, steps, quit_key):
     text = "".join(output)
     checks = {
         "exits with 0": code[0] == 0,
+        "raw mode only while running": raw_while_running and not (is_raw and is_raw()),
         "enters the alternate screen": "\x1b[?1049h" in text,
         "draws the footer": "CPU" in text,
         "leaves the alternate screen": text.rfind("\x1b[?1049l") > text.rfind("\x1b[?1049h"),
