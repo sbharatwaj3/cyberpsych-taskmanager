@@ -20,7 +20,13 @@ pub fn sanitize(text: &str) -> String {
 /// ending in `…` when something was removed.
 pub fn fit_text(text: &str, max_width: usize) -> String {
     let clean = sanitize(text);
-    if clean.width() <= max_width {
+    // Per grapheme, as ratatui draws it: some ligatures measure narrower as a whole string.
+    if clean
+        .graphemes(true)
+        .map(UnicodeWidthStr::width)
+        .sum::<usize>()
+        <= max_width
+    {
         return clean;
     }
     if max_width == 0 {
@@ -58,6 +64,12 @@ mod tests {
         assert_eq!(fit_text("rustc", 5), "rustc");
         assert_eq!(fit_text("rustc.exe", 5), "rust…");
         assert_eq!(fit_text("rustc", 0), "");
+        // Measured as a whole string this ligature is one cell, but it is drawn as two.
+        let drawn: usize = fit_text(&"لا".repeat(30), 31)
+            .graphemes(true)
+            .map(|g| g.width())
+            .sum();
+        assert!(drawn <= 31, "{drawn}");
         for w in 0..12 {
             assert!(fit_text("a日👩‍🚀éb語c", w).width() <= w);
         }
