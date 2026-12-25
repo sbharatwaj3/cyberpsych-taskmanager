@@ -26,7 +26,7 @@ impl RateCounter {
     fn update(&mut self, total: u64, elapsed: Duration) -> Option<u64> {
         let previous = self.0.replace(total)?;
         let delta = total.checked_sub(previous)?;
-        is_usable(elapsed).then(|| (delta as f64 / elapsed.as_secs_f64()) as u64)
+        is_usable(elapsed).then_some((delta as f64 / elapsed.as_secs_f64()) as u64)
     }
 }
 
