@@ -105,6 +105,12 @@ impl DemoStressTelemetrySource {
             .chain(BYSTANDERS)
             .zip(4200..)
             .map(|((name, cpu, memory_mib, disk_kib), pid)| ProcessSample {
+                gpu_percent: Some(match name {
+                    CULPRIT => (cpu / FULL_LOAD_CPU * 88.0).min(88.0),
+                    "HOLO_COMPOSITOR" => 2.5,
+                    "OBS_ENC" => 1.8,
+                    _ => 0.0,
+                }),
                 identity: ProcessIdentity {
                     source: SourceKind::Demo,
                     pid,
@@ -112,6 +118,7 @@ impl DemoStressTelemetrySource {
                     owner_id: Some("demo".into()),
                 },
                 name: name.into(),
+                title: None,
                 cpu_percent: Some(cpu + self.rng.gen_range(-1.0..=1.0) * (cpu * 0.08).min(3.0)),
                 memory_bytes: memory_mib * MIB,
                 disk_read_bytes_per_sec: Some(disk_kib * 1024),
@@ -123,7 +130,7 @@ impl DemoStressTelemetrySource {
 }
 
 impl TelemetrySource for DemoStressTelemetrySource {
-    fn sample(&mut self) -> SystemSnapshot {
+    fn sample(&mut self) -> Option<SystemSnapshot> {
         let second = self.tick % DEMO_CYCLE_SECS;
         let generation = self.base_generation + self.tick / DEMO_CYCLE_SECS;
         let timestamp_ms = self.tick * 1000;
@@ -142,9 +149,9 @@ impl TelemetrySource for DemoStressTelemetrySource {
         if second >= COLLAPSE_SEC
             && let Some(i) = processes.iter().position(|p| p.name == CULPRIT)
         {
-            let culprit = processes.remove(i);
+            processes.remove(i);
             if second == COLLAPSE_SEC {
-                simulated_exits.push(culprit.identity);
+                simulated_exits.push(app_key(CULPRIT));
             }
         }
 
@@ -163,7 +170,7 @@ impl TelemetrySource for DemoStressTelemetrySource {
         let scaled = |max: u64, by: f32| (max as f64 * f64::from(by)) as u64;
 
         sort_by_rank(&mut processes, RAM_TOTAL);
-        SystemSnapshot {
+        Some(SystemSnapshot {
             source: SourceKind::Demo,
             timestamp_ms,
             source_generation: generation,
@@ -186,17 +193,18 @@ impl TelemetrySource for DemoStressTelemetrySource {
             disk_write_bytes_per_sec: Some(disk_write),
             gpu: Some(GpuMetrics {
                 name: "NEON GT (SIM)".into(),
-                temp_celsius: self.gpu_temp,
+                temp_celsius: Some(self.gpu_temp),
                 utilization_percent: Some(4.0 + load * 94.0),
                 vram_bytes: Some((GIB + scaled(10 * GIB, load), 12 * GIB)),
             }),
+            sensor_celsius: None,
             processes,
             simulated_exits,
-        }
+        })
     }
 
     fn source_name(&self) -> &'static str {
-        "DEMO"
+        "Demo (simulated)"
     }
 }
 
@@ -229,7 +237,7 @@ mod tests {
     ) -> Vec<SystemSnapshot> {
         (0..CYCLE)
             .map(|second| {
-                let s = source.sample();
+                let s = source.sample().unwrap();
                 if second == at {
                     let id = named(&s, target).expect("target is running");
                     kills.lock().unwrap().insert(id);
@@ -280,13 +288,13 @@ mod tests {
         let (mut a, _) = demo(7);
         let (mut b, _) = demo(7);
         for i in 0..90 {
-            let s = a.sample();
-            assert_eq!(s, b.sample(), "sample {i}");
+            let s = a.sample().unwrap();
+            assert_eq!(s, b.sample().unwrap(), "sample {i}");
             assert_eq!(s.source_generation, 100 + i / DEMO_CYCLE_SECS);
             assert_eq!(s.sample_sequence, i % DEMO_CYCLE_SECS);
             assert_eq!(s.timestamp_ms, i * 1000);
         }
-        assert_ne!(demo(1).0.sample(), demo(2).0.sample());
+        assert_ne!(demo(1).0.sample().unwrap(), demo(2).0.sample().unwrap());
     }
 
     #[test]
@@ -294,7 +302,7 @@ mod tests {
         for seed in 0..64 {
             let (mut source, _) = demo(seed);
             for cycle in 0..2 {
-                let samples: Vec<_> = (0..CYCLE).map(|_| source.sample()).collect();
+                let samples: Vec<_> = (0..CYCLE).map(|_| source.sample().unwrap()).collect();
                 let track = evaluate(&samples);
                 let entry = |tier| track.iter().position(|t| t.1 >= tier);
                 let context = format!("seed {seed} cycle {cycle}: {track:?}");
@@ -316,8 +324,8 @@ mod tests {
     #[test]
     fn culprit_exits_once_at_second_39() {
         let (mut source, _) = demo(3);
-        let samples: Vec<_> = (0..CYCLE).map(|_| source.sample()).collect();
-        let culprit = named(&samples[0], CULPRIT).unwrap();
+        let samples: Vec<_> = (0..CYCLE).map(|_| source.sample().unwrap()).collect();
+        let culprit = app_key(CULPRIT);
         for (second, s) in samples.iter().enumerate() {
             assert_eq!(named(s, CULPRIT).is_some(), second < 39, "second {second}");
             let expected: &[_] = if second == 39 {
@@ -341,7 +349,7 @@ mod tests {
             assert!(samples.iter().all(|s| s.simulated_exits.is_empty()));
             assert_eq!(evaluate(&samples)[44].1, 0);
 
-            let next = source.sample();
+            let next = source.sample().unwrap();
             assert!(kills.lock().unwrap().is_empty());
             assert_eq!(next.processes.len(), samples[0].processes.len());
             assert_ne!(named(&next, CULPRIT), named(&samples[0], CULPRIT));
@@ -354,7 +362,7 @@ mod tests {
         let (mut source, kills) = demo(5);
         let samples = cycle_with_kill(&mut source, &kills, "DOCKERD", 12);
         for (second, s) in samples.iter().enumerate() {
-            let mut expected = plain.sample().processes;
+            let mut expected = plain.sample().unwrap().processes;
             if second > 12 {
                 expected.retain(|p| p.name != "DOCKERD");
             }
@@ -366,7 +374,7 @@ mod tests {
     #[test]
     fn cast_is_synthetic_and_sensors_ramp() {
         let (mut source, _) = demo(9);
-        let samples: Vec<_> = (0..CYCLE).map(|_| source.sample()).collect();
+        let samples: Vec<_> = (0..CYCLE).map(|_| source.sample().unwrap()).collect();
         for name in [
             "RED_CIRCUIT.EXE",
             "NEURAL_SYNC",
@@ -399,7 +407,7 @@ mod tests {
             );
         };
         grows("temperature", &|s| {
-            s.gpu.as_ref().unwrap().temp_celsius.into()
+            s.gpu.as_ref().unwrap().temp_celsius.unwrap().into()
         });
         grows("network", &|s| s.net_rx_bytes_per_sec.unwrap() as f64);
         grows("disk", &|s| s.disk_write_bytes_per_sec.unwrap() as f64);

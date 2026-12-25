@@ -6,6 +6,7 @@ pub mod optic;
 pub mod platform;
 pub mod renderer;
 pub mod simulation;
+pub mod tasks;
 pub mod telemetry;
 pub mod terminal;
 pub mod worker;

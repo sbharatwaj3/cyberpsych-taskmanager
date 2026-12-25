@@ -33,7 +33,7 @@ fn to_ascii(cell: &mut Cell) {
     let symbol = cell.symbol().chars().next().unwrap_or(' ');
     let stand_in = match symbol {
         '▀' => return half_block(cell),
-        '█' => '_', // the finder's cursor
+        '█' => '#',
         '░' => ':',
         '▒' => '%',
         '▓' => '#',
@@ -45,9 +45,13 @@ fn to_ascii(cell: &mut Cell) {
         '…' => '~',
         '°' | '\u{2800}' => ' ',
         '·' => '.',
-        '▶' => '>',
-        '←' => '<',
-        '→' => '>',
+        '▸' => '+',
+        '▾' => '-',
+        '▼' => 'v',
+        '↑' => '^',
+        '↓' => 'v',
+        '●' => '*',
+        '▌' | '▐' => '|',
         // More dots, denser character.
         '\u{2801}'..='\u{28FF}' => {
             b"..::-=+*#"[(symbol as u32 & 0xFF).count_ones() as usize] as char

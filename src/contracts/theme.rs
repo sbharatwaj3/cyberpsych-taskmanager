@@ -12,9 +12,13 @@ pub enum ThemeId {
 pub struct Palette {
     pub id: ThemeId,
     pub name: &'static str,
-    pub bg_sky_cool: Color,
-    pub bg_sky_warm: Color,
-    pub bg_sky_hot: Color,
+    /// Behind all text.
+    pub panel: Color,
+    /// Sky from the top down. The glow over the horizon goes from calm to hot with the load.
+    pub zenith: Color,
+    pub mid_sky: Color,
+    pub glow_calm: Color,
+    pub glow_hot: Color,
     pub building_silhouette: Color,
     pub building_edge: Color,
     pub window_lit: Color,
@@ -27,6 +31,19 @@ pub struct Palette {
     pub text_dim: Color,
     pub text_bright: Color,
 }
+
+/// One color per tower, by slot, and the same for the app's row in the list. Checked for
+/// contrast on dark and for color-blind separation of neighbours; the name is always there too.
+pub const APP_COLORS: [Color; super::TOWER_COUNT] = [
+    Color::Rgb(51, 140, 237),
+    Color::Rgb(231, 102, 36),
+    Color::Rgb(0, 168, 136),
+    Color::Rgb(210, 142, 5),
+    Color::Rgb(226, 77, 139),
+    Color::Rgb(10, 172, 35),
+    Color::Rgb(152, 135, 239),
+    Color::Rgb(235, 98, 99),
+];
 
 impl ThemeId {
     pub fn next(self) -> Self {
@@ -41,10 +58,12 @@ impl ThemeId {
         match self {
             Self::MidnightGrid => Palette {
                 id: self,
-                name: "MIDNIGHT GRID",
-                bg_sky_cool: Color::Rgb(10, 10, 22),
-                bg_sky_warm: Color::Rgb(32, 12, 42),
-                bg_sky_hot: Color::Rgb(64, 10, 24),
+                name: "Midnight grid",
+                panel: Color::Rgb(11, 12, 26),
+                zenith: Color::Rgb(8, 8, 30),
+                mid_sky: Color::Rgb(46, 22, 86),
+                glow_calm: Color::Rgb(44, 104, 158),
+                glow_hot: Color::Rgb(255, 96, 72),
                 building_silhouette: Color::Rgb(16, 18, 30),
                 building_edge: Color::Rgb(36, 46, 72),
                 window_lit: Color::Rgb(0, 240, 255),
@@ -59,10 +78,12 @@ impl ThemeId {
             },
             Self::RedCircuit => Palette {
                 id: self,
-                name: "RED CIRCUIT",
-                bg_sky_cool: Color::Rgb(10, 8, 10),
-                bg_sky_warm: Color::Rgb(34, 8, 12),
-                bg_sky_hot: Color::Rgb(78, 8, 16),
+                name: "Red circuit",
+                panel: Color::Rgb(13, 9, 12),
+                zenith: Color::Rgb(10, 5, 12),
+                mid_sky: Color::Rgb(66, 12, 34),
+                glow_calm: Color::Rgb(150, 38, 58),
+                glow_hot: Color::Rgb(255, 128, 48),
                 building_silhouette: Color::Rgb(18, 14, 16),
                 building_edge: Color::Rgb(72, 24, 30),
                 window_lit: Color::Rgb(235, 235, 240),
@@ -77,10 +98,12 @@ impl ThemeId {
             },
             Self::AmberRain => Palette {
                 id: self,
-                name: "AMBER RAIN",
-                bg_sky_cool: Color::Rgb(12, 20, 24),
-                bg_sky_warm: Color::Rgb(42, 24, 12),
-                bg_sky_hot: Color::Rgb(84, 34, 10),
+                name: "Amber rain",
+                panel: Color::Rgb(10, 16, 20),
+                zenith: Color::Rgb(6, 14, 24),
+                mid_sky: Color::Rgb(34, 48, 62),
+                glow_calm: Color::Rgb(176, 108, 46),
+                glow_hot: Color::Rgb(255, 104, 30),
                 building_silhouette: Color::Rgb(18, 22, 24),
                 building_edge: Color::Rgb(58, 72, 68),
                 window_lit: Color::Rgb(255, 168, 48),
@@ -95,10 +118,12 @@ impl ThemeId {
             },
             Self::Ghost => Palette {
                 id: self,
-                name: "GHOST PHOSPHOR",
-                bg_sky_cool: Color::Rgb(6, 16, 12),
-                bg_sky_warm: Color::Rgb(12, 32, 20),
-                bg_sky_hot: Color::Rgb(44, 24, 16),
+                name: "Ghost phosphor",
+                panel: Color::Rgb(6, 14, 11),
+                zenith: Color::Rgb(3, 10, 10),
+                mid_sky: Color::Rgb(8, 48, 38),
+                glow_calm: Color::Rgb(34, 150, 100),
+                glow_hot: Color::Rgb(236, 214, 70),
                 building_silhouette: Color::Rgb(10, 22, 16),
                 building_edge: Color::Rgb(28, 86, 56),
                 window_lit: Color::Rgb(48, 255, 148),

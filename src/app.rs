@@ -1,21 +1,25 @@
-//! Wires telemetry, simulation, targeting and drawing together. Time and samples are passed
-//! in, so everything here runs in tests without a terminal, a clock or the OS.
+//! Wires telemetry, simulation, the task list and drawing together. Time and samples are
+//! passed in, so everything here runs in tests without a terminal, a clock or the OS.
 
 use crate::contracts::*;
-use crate::optic::{ActionWorker, OpticScanner};
+use crate::optic::ActionWorker;
 use crate::simulation::CitySimulation;
+use crate::tasks::TaskList;
 use crate::worker::{PollControl, Published};
 use ratatui::Frame;
-use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::crossterm::event::{
+    KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 use ratatui::layout::Rect;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// Without a fresh live sample for this long, data is stale and live actions are refused.
-pub const STALE_AFTER: Duration = Duration::from_secs(3);
+pub const STALE_AFTER: Duration = Duration::from_secs(4);
 
 /// The same key again this soon counts as held down, not pressed twice.
 const KEY_REPEAT_GAP: Duration = Duration::from_millis(150);
+const WHEEL_ROWS: i32 = 3;
 
 #[derive(Debug, Clone, Copy)]
 pub struct Options {
@@ -29,9 +33,11 @@ pub struct Options {
 pub struct App {
     options: Options,
     theme: ThemeId,
+    view: ViewMode,
     control: PollControl,
     simulation: CitySimulation,
-    scanner: OpticScanner,
+    tasks: TaskList,
+    trends: Trends,
     actions: ActionWorker,
     /// Last sample applied to the city.
     snapshot: Option<Arc<SystemSnapshot>>,
@@ -40,7 +46,8 @@ pub struct App {
     label: &'static str,
     last_capture: Option<Instant>,
     phase: SamplePhase,
-    mode: LayoutMode,
+    screen: Rect,
+    layout: ScreenLayout,
     last_press: Option<(KeyCode, Instant)>,
     quit: bool,
 }
@@ -55,20 +62,23 @@ impl App {
         Self {
             options,
             theme: options.theme,
+            view: ViewMode::default(),
             control: PollControl {
                 kind,
                 generation: GENERATION_STRIDE,
                 paused: false,
             },
             simulation: empty_city(&options, 0, 0),
-            scanner: OpticScanner::default(),
+            tasks: TaskList::default(),
+            trends: Trends::default(),
             actions,
             snapshot: None,
             held: None,
             label: placeholder_label(kind),
             last_capture: None,
             phase: SamplePhase::Warmup,
-            mode: LayoutMode::TooSmall,
+            screen: Rect::ZERO,
+            layout: screen_layout(Rect::ZERO, ViewMode::default()),
             last_press: None,
             quit: false,
         }
@@ -85,32 +95,42 @@ impl App {
 
     /// Nothing moves by itself, so the caller can redraw at a low rate.
     pub fn is_still(&self) -> bool {
-        self.control.paused || self.options.reduced_motion || self.mode == LayoutMode::TooSmall
+        self.control.paused || self.options.reduced_motion || self.layout.city.height == 0
     }
 
     pub fn city(&self) -> &CityState {
         self.simulation.state()
     }
 
-    pub fn optic(&self) -> &OpticOverlayState {
-        self.scanner.state()
+    pub fn tasks(&self) -> &TaskListState {
+        self.tasks.state()
     }
 
     pub fn resize(&mut self, width: u16, height: u16) {
-        let layout = screen_layout(Rect::new(0, 0, width, height));
-        self.mode = layout.mode;
-        let city = self.simulation.state();
-        if layout.mode != LayoutMode::TooSmall
-            && (city.width, city.height) != (layout.city.width, layout.city.height)
-        {
-            self.simulation
-                .resize(layout.city.width, layout.city.height);
-            // Billboard slots may have moved; repeating a sample changes no history.
-            if let Some(snapshot) = &self.snapshot {
-                self.scanner.sync(snapshot, self.simulation.state());
-            }
+        let screen = Rect::new(0, 0, width, height);
+        if screen != self.screen {
+            self.screen = screen;
+            self.lay_out();
         }
+    }
+
+    fn lay_out(&mut self) {
+        self.layout = screen_layout(self.screen, self.view);
+        let city = self.layout.city;
+        if city.height > 0 {
+            self.simulation.resize(city.width, city.height);
+            self.arrange_city();
+        }
+        let rows = self.layout.table.height.saturating_sub(1);
+        self.tasks.set_page(rows.into());
         self.refresh_permissions();
+    }
+
+    fn arrange_city(&mut self) {
+        if let Some(snapshot) = &self.snapshot {
+            let metric = self.tasks.state().sort;
+            self.simulation.arrange(snapshot, self.tasks.apps(), metric);
+        }
     }
 
     /// Accepts a published sample. Leftovers of a source that is no longer active are dropped.
@@ -132,9 +152,45 @@ impl App {
     }
 
     fn apply(&mut self, snapshot: Arc<SystemSnapshot>) {
-        self.simulation.observe(&snapshot);
-        self.scanner.sync(&snapshot, self.simulation.state());
+        let newest = self.snapshot.as_ref();
+        if newest.is_some_and(|s| {
+            (s.source_generation, s.sample_sequence)
+                >= (snapshot.source_generation, snapshot.sample_sequence)
+        }) {
+            return;
+        }
+        self.tasks.observe(&snapshot);
+        let metric = self.tasks.state().sort;
+        self.simulation
+            .observe(&snapshot, self.tasks.apps(), metric);
+        self.record_trends(&snapshot);
         self.snapshot = Some(snapshot);
+    }
+
+    fn record_trends(&mut self, s: &SystemSnapshot) {
+        let sum = |a: Option<u64>, b: Option<u64>| Some((a? as f64 + b? as f64) as f32);
+        let t = &mut self.trends;
+        for (history, value) in [
+            (&mut t.cpu, s.cpu_total_percent),
+            (&mut t.memory, Some(s.ram_ratio() * 100.0)),
+            (
+                &mut t.gpu,
+                s.gpu.as_ref().and_then(|g| g.utilization_percent),
+            ),
+            (
+                &mut t.disk,
+                sum(s.disk_read_bytes_per_sec, s.disk_write_bytes_per_sec),
+            ),
+            (
+                &mut t.network,
+                sum(s.net_rx_bytes_per_sec, s.net_tx_bytes_per_sec),
+            ),
+        ] {
+            if history.len() == HISTORY_LEN {
+                history.remove(0);
+            }
+            history.push(value);
+        }
     }
 
     /// Advances one frame.
@@ -154,32 +210,43 @@ impl App {
             // A result from before a mode switch belongs to a city that no longer exists.
             let current = self.snapshot.as_ref().map(|s| s.source_generation);
             if report.outcome == KillOutcome::Flatlined
-                && current == Some(report.request.source_generation)
+                && current == Some(report.task.source_generation)
+                && self.ended_whole_app(&report.task)
             {
-                self.simulation.trigger_blackout(&report.request.identity);
+                self.simulation.trigger_blackout(&report.task.app_key);
             }
-            self.scanner.apply_report(&report);
+            self.tasks.apply_report(&report);
         }
         if !self.control.paused {
             self.simulation.advance(dt);
         }
-        self.scanner.tick(dt, self.is_still());
+        self.tasks.tick(dt);
+    }
+
+    /// Ending one of an app's processes leaves its tower standing.
+    fn ended_whole_app(&self, task: &EndTask) -> bool {
+        self.snapshot.as_ref().is_some_and(|s| {
+            let mut others = s.processes.iter().filter(|p| {
+                app_key(&p.name) == task.app_key
+                    && !task.targets.iter().any(|t| t.identity == p.identity)
+            });
+            others.next().is_none()
+        })
     }
 
     fn refresh_permissions(&mut self) {
-        let blocked = if self.mode == LayoutMode::TooSmall {
-            Some("TERMINAL TOO SMALL")
+        let blocked = if self.layout.mode == LayoutMode::TooSmall {
+            Some("the window is too small")
         } else if self.control.paused {
-            Some("PAUSED")
+            Some("the monitor is paused")
         } else {
             match self.phase {
-                SamplePhase::Warmup => Some("WARMING UP"),
-                SamplePhase::Stale => Some("DATA IS STALE"),
+                SamplePhase::Warmup => Some("still reading the first values"),
+                SamplePhase::Stale => Some("the readings are out of date"),
                 SamplePhase::Fresh => None,
             }
         };
-        self.scanner
-            .set_actions_allowed(blocked.is_none(), blocked.unwrap_or_default());
+        self.tasks.set_blocked(blocked);
     }
 
     pub fn on_key(&mut self, mut key: KeyEvent, now: Instant) {
@@ -192,14 +259,81 @@ impl App {
                 key.kind = KeyEventKind::Repeat;
             }
         }
-        if let Some(action) = map_key(key, self.scanner.state(), self.mode) {
+        let page = i32::from(self.layout.table.height).saturating_sub(2).max(1);
+        if let Some(action) = map_key(key, self.tasks.state(), self.layout.mode, page) {
             self.perform(action);
+        }
+    }
+
+    /// Everything on screen that looks like a button is one.
+    pub fn on_mouse(&mut self, mouse: MouseEvent) {
+        if self.layout.mode == LayoutMode::TooSmall {
+            return;
+        }
+        let at = (mouse.column, mouse.row).into();
+        let is_modal = self.tasks.state().confirm.is_some() || self.tasks.state().show_help;
+        match mouse.kind {
+            MouseEventKind::ScrollUp if !is_modal => self.perform(UserAction::Move(-WHEEL_ROWS)),
+            MouseEventKind::ScrollDown if !is_modal => self.perform(UserAction::Move(WHEEL_ROWS)),
+            MouseEventKind::Down(MouseButton::Left) => {
+                if self.tasks.state().confirm.is_some() {
+                    let [_, yes, no] = confirm_layout(self.screen);
+                    if yes.contains(at) {
+                        self.perform(UserAction::Confirm);
+                    } else if no.contains(at) {
+                        self.perform(UserAction::Dismiss);
+                    }
+                } else if self.tasks.state().show_help {
+                    self.perform(UserAction::Dismiss);
+                } else {
+                    self.click(mouse.column, mouse.row);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn click(&mut self, x: u16, y: u16) {
+        let at = (x, y).into();
+        let l = self.layout;
+        if l.footer.contains(at) {
+            let hint = footer_hints(l.footer)
+                .into_iter()
+                .find(|h| (h.x..h.x + h.width).contains(&x));
+            if let Some(action) = hint.and_then(|h| h.action) {
+                self.perform(action);
+            }
+        } else if l.table.contains(at) {
+            if y == l.table.y {
+                let columns = table_columns(l.table).into_iter();
+                let hit = columns.rev().find(|c| x >= c.1);
+                if let Some((metric, ..)) = hit {
+                    self.perform(UserAction::SortBy(metric));
+                }
+            } else {
+                let row = self.tasks.state().offset + usize::from(y - l.table.y - 1);
+                self.tasks.click_row(row);
+            }
+        } else if l.city.contains(at) {
+            // The sign and the air above a tower belong to it as well.
+            let x = x - l.city.x;
+            let towers = self.simulation.state().towers.iter();
+            let hit = towers.min_by_key(|t| (t.x + t.width / 2).abs_diff(x));
+            if let Some(tower) = hit.filter(|t| (t.x + t.width / 2).abs_diff(x) <= t.sign_width / 2)
+            {
+                let key = tower.app_key.clone();
+                self.tasks.select_app(&key);
+            }
         }
     }
 
     fn perform(&mut self, action: UserAction) {
         match action {
             UserAction::Quit => self.quit = true,
+            UserAction::NextView => {
+                self.view = self.view.next();
+                self.lay_out();
+            }
             UserAction::CycleTheme => self.theme = self.theme.next(),
             UserAction::TogglePause => {
                 self.control.paused = !self.control.paused;
@@ -210,13 +344,19 @@ impl App {
             }
             UserAction::ToggleDemoMode => self.switch_source(),
             other => {
-                if let Some(request) = self.scanner.handle(other)
-                    && !self.actions.submit(request.clone())
+                let sort = self.tasks.state().sort;
+                if let Some(task) = self.tasks.handle(other)
+                    && !self.actions.submit(task.clone())
                 {
-                    let error = "not sent, earlier requests are still running".into();
-                    let outcome = KillOutcome::Failed { error };
-                    self.scanner
-                        .apply_report(&FlatlineReport { request, outcome });
+                    let error = "an earlier one is still being ended".into();
+                    self.tasks.apply_report(&EndReport {
+                        task,
+                        outcome: KillOutcome::Failed { error },
+                        ended: 0,
+                    });
+                }
+                if self.tasks.state().sort != sort {
+                    self.arrange_city();
                 }
             }
         }
@@ -234,11 +374,12 @@ impl App {
         // The old readings must not stand under the new label while the source starts.
         let (width, height) = (self.city().width, self.city().height);
         self.simulation = empty_city(&self.options, width, height);
+        self.trends = Trends::default();
         self.held = None;
         self.last_capture = None;
         self.phase = SamplePhase::Warmup;
         self.label = placeholder_label(self.control.kind);
-        self.scanner.reset_source();
+        self.tasks.reset_source();
         self.refresh_permissions();
     }
 
@@ -248,7 +389,9 @@ impl App {
             &RenderView {
                 city: self.simulation.state(),
                 snapshot: self.snapshot.as_deref(),
-                optic: self.scanner.state(),
+                tasks: self.tasks.state(),
+                trends: &self.trends,
+                view: self.view,
                 palette: self.theme.palette(),
                 status: SourceStatus {
                     kind: self.control.kind,
@@ -272,13 +415,18 @@ fn empty_city(options: &Options, width: u16, height: u16) -> CitySimulation {
 /// Shown until the first sample brings the source's own label.
 fn placeholder_label(kind: SourceKind) -> &'static str {
     match kind {
-        SourceKind::Live => "LIVE",
-        SourceKind::Demo => "DEMO",
+        SourceKind::Live => "Live",
+        SourceKind::Demo => "Demo (simulated)",
     }
 }
 
-/// Routes a key to the topmost overlay only: confirmation, help, finder, then the city.
-fn map_key(key: KeyEvent, optic: &OpticOverlayState, mode: LayoutMode) -> Option<UserAction> {
+/// Routes a key to the topmost thing only: question, help, search, then the list.
+fn map_key(
+    key: KeyEvent,
+    tasks: &TaskListState,
+    mode: LayoutMode,
+    page: i32,
+) -> Option<UserAction> {
     use UserAction::*;
     if key.kind == KeyEventKind::Release {
         return None;
@@ -295,49 +443,58 @@ fn map_key(key: KeyEvent, optic: &OpticOverlayState, mode: LayoutMode) -> Option
     if mode == LayoutMode::TooSmall {
         return matches!(key.code, KeyCode::Char('q')).then_some(Quit);
     }
-    // Holding a key may move or type, but must never confirm, request or toggle anything.
+    // Holding a key may move or type, but must never confirm, ask or toggle anything.
     let held = key.kind == KeyEventKind::Repeat;
-    if optic.pending_flatline.is_some() {
+    if tasks.confirm.is_some() {
         return match key.code {
             _ if held => None,
-            KeyCode::Char('y' | 'Y') => Some(ConfirmFlatline),
+            KeyCode::Char('y' | 'Y') => Some(Confirm),
             KeyCode::Char('n' | 'N') | KeyCode::Esc => Some(Dismiss),
             _ => None,
         };
     }
-    if optic.show_help {
+    if tasks.show_help {
         return match key.code {
             _ if held => None,
-            KeyCode::Char('?') | KeyCode::Esc => Some(Dismiss),
+            KeyCode::Char('?') | KeyCode::Esc | KeyCode::Enter => Some(Dismiss),
             KeyCode::Char('q') => Some(Quit),
             _ => None,
         };
     }
-    if optic.fuzzy_open {
+    match key.code {
+        KeyCode::Up => return Some(Move(-1)),
+        KeyCode::Down => return Some(Move(1)),
+        KeyCode::PageUp => return Some(Move(-page)),
+        KeyCode::PageDown => return Some(Move(page)),
+        KeyCode::Home => return Some(First),
+        KeyCode::End => return Some(Last),
+        KeyCode::Delete if !held => return Some(AskEndTask),
+        KeyCode::Esc if !held => return Some(Dismiss),
+        _ => {}
+    }
+    if tasks.typing {
         return match key.code {
-            KeyCode::Up => Some(TargetPrev),
-            KeyCode::Down => Some(TargetNext),
-            KeyCode::Backspace => Some(FuzzyBackspace),
-            KeyCode::Char(c) => Some(FuzzyInput(c)),
-            _ if held => None,
-            KeyCode::Enter => Some(FuzzyConfirm),
-            KeyCode::Esc => Some(Dismiss),
+            KeyCode::Backspace => Some(FilterBackspace),
+            KeyCode::Char(c) => Some(FilterInput(c)),
+            KeyCode::Enter if !held => Some(FilterDone),
             _ => None,
         };
     }
     match key.code {
-        KeyCode::Char('j') | KeyCode::Right => Some(TargetNext),
-        KeyCode::Char('k') | KeyCode::Left => Some(TargetPrev),
+        KeyCode::Char('j') => Some(Move(1)),
+        KeyCode::Char('k') => Some(Move(-1)),
         _ if held => None,
-        KeyCode::Char(' ') | KeyCode::Tab => Some(ToggleOptic),
-        KeyCode::Char('/') => Some(OpenFuzzySearch),
-        KeyCode::Char('K') => Some(RequestFlatline),
+        KeyCode::Enter | KeyCode::Char(' ') => Some(ToggleExpand),
+        KeyCode::Right => Some(Expand(true)),
+        KeyCode::Left => Some(Expand(false)),
+        KeyCode::Char('/') => Some(OpenFilter),
+        KeyCode::Char('s') | KeyCode::Tab => Some(NextSort),
+        KeyCode::Char('v') => Some(NextView),
         KeyCode::Char('t') => Some(CycleTheme),
         KeyCode::Char('d') => Some(ToggleDemoMode),
         KeyCode::Char('p') => Some(TogglePause),
         KeyCode::Char('?') => Some(ToggleHelp),
         KeyCode::Char('q') => Some(Quit),
-        KeyCode::Esc => Some(Dismiss),
         _ => None,
     }
 }
@@ -347,93 +504,93 @@ mod tests {
     use super::*;
     use UserAction::*;
 
-    const FULL: LayoutMode = LayoutMode::Full;
+    const NORMAL: LayoutMode = LayoutMode::Normal;
 
-    fn press(c: char) -> KeyEvent {
-        KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE)
+    fn press(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
     }
 
-    fn held(c: char) -> KeyEvent {
+    fn map(key: KeyEvent, tasks: &TaskListState) -> Option<UserAction> {
+        map_key(key, tasks, NORMAL, 10)
+    }
+
+    fn typed(c: char, tasks: &TaskListState) -> Option<UserAction> {
+        map(press(KeyCode::Char(c)), tasks)
+    }
+
+    fn held(code: KeyCode) -> KeyEvent {
         KeyEvent {
             kind: KeyEventKind::Repeat,
-            ..press(c)
+            ..press(code)
         }
     }
 
-    fn confirming() -> OpticOverlayState {
-        OpticOverlayState {
-            pending_flatline: Some(FlatlineRequest {
-                identity: fixtures::identity(SourceKind::Demo, 1),
-                displayed_name: "x".into(),
+    fn asking() -> TaskListState {
+        TaskListState {
+            confirm: Some(EndTask {
+                app_key: "x".into(),
+                title: "x".into(),
+                source: SourceKind::Demo,
                 source_generation: 1,
+                targets: Vec::new(),
             }),
-            fuzzy_open: true,
+            typing: true,
             show_help: true,
             ..Default::default()
         }
     }
 
     #[test]
-    fn keys_reach_only_the_topmost_overlay() {
-        let c = confirming();
-        assert_eq!(map_key(press('y'), &c, FULL), Some(ConfirmFlatline));
-        for other in ['q', 'd', 't', 'K', '/', 'a', ' '] {
-            assert_eq!(map_key(press(other), &c, FULL), None, "{other}");
+    fn keys_reach_only_the_topmost_thing() {
+        let ask = asking();
+        assert_eq!(typed('y', &ask), Some(Confirm));
+        assert_eq!(typed('n', &ask), Some(Dismiss));
+        for other in ['q', 'd', 't', '/', 'a', ' '] {
+            assert_eq!(typed(other, &ask), None, "{other}");
         }
-        let finder = OpticOverlayState {
-            fuzzy_open: true,
-            ..Default::default()
-        };
-        for typed in ['q', 'K', 'y', ' ', '?'] {
-            assert_eq!(
-                map_key(press(typed), &finder, FULL),
-                Some(FuzzyInput(typed))
-            );
+        for other in [KeyCode::Enter, KeyCode::Delete, KeyCode::Down] {
+            assert_eq!(map(press(other), &ask), None, "{other}");
         }
-        let help = OpticOverlayState {
+        let help = TaskListState {
             show_help: true,
-            fuzzy_open: true,
+            typing: true,
             ..Default::default()
         };
-        assert_eq!(map_key(press('d'), &help, FULL), None);
-        assert_eq!(map_key(press('?'), &help, FULL), Some(Dismiss));
+        assert_eq!(typed('d', &help), None);
+        assert_eq!(typed('?', &help), Some(Dismiss));
+        let search = TaskListState {
+            typing: true,
+            ..Default::default()
+        };
+        for c in ['q', 'y', ' ', '?', 'j'] {
+            assert_eq!(typed(c, &search), Some(FilterInput(c)));
+        }
+        assert_eq!(map(press(KeyCode::Down), &search), Some(Move(1)));
     }
 
     #[test]
-    fn a_held_or_released_key_cannot_confirm_or_request() {
-        let idle = OpticOverlayState::default();
-        assert_eq!(map_key(held('y'), &confirming(), FULL), None);
-        assert_eq!(map_key(held('K'), &idle, FULL), None);
-        assert_eq!(map_key(held('d'), &idle, FULL), None);
-        assert_eq!(map_key(held('j'), &idle, FULL), Some(TargetNext));
+    fn a_held_or_released_key_cannot_confirm_or_ask() {
+        let idle = TaskListState::default();
+        assert_eq!(map(held(KeyCode::Char('y')), &asking()), None);
+        assert_eq!(map(held(KeyCode::Delete), &idle), None);
+        assert_eq!(map(held(KeyCode::Char('d')), &idle), None);
+        assert_eq!(map(held(KeyCode::Down), &idle), Some(Move(1)));
         let released = KeyEvent {
             kind: KeyEventKind::Release,
-            ..press('y')
+            ..press(KeyCode::Char('y'))
         };
-        assert_eq!(map_key(released, &confirming(), FULL), None);
+        assert_eq!(map(released, &asking()), None);
     }
 
     #[test]
     fn ctrl_c_always_quits_and_q_quits_a_tiny_terminal() {
-        let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
-        assert_eq!(map_key(ctrl_c, &confirming(), FULL), Some(Quit));
-        assert_eq!(
-            map_key(press('q'), &confirming(), LayoutMode::TooSmall),
-            Some(Quit)
-        );
-        assert_eq!(
-            map_key(press('y'), &confirming(), LayoutMode::TooSmall),
-            None
-        );
-        let ctrl_d = KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL);
-        assert_eq!(map_key(ctrl_d, &OpticOverlayState::default(), FULL), None);
-    }
-
-    #[test]
-    fn lowercase_k_moves_and_uppercase_k_requests() {
-        let idle = OpticOverlayState::default();
-        assert_eq!(map_key(press('k'), &idle, FULL), Some(TargetPrev));
-        let shift_k = KeyEvent::new(KeyCode::Char('K'), KeyModifiers::SHIFT);
-        assert_eq!(map_key(shift_k, &idle, FULL), Some(RequestFlatline));
+        let ctrl = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
+        assert_eq!(map(ctrl('c'), &asking()), Some(Quit));
+        assert_eq!(map(ctrl('d'), &TaskListState::default()), None);
+        let tiny = |c| {
+            let key = press(KeyCode::Char(c));
+            map_key(key, &asking(), LayoutMode::TooSmall, 1)
+        };
+        assert_eq!((tiny('q'), tiny('y')), (Some(Quit), None));
     }
 }

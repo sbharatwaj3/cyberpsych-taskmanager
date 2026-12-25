@@ -40,10 +40,12 @@ pub fn processes(source: SourceKind) -> Vec<ProcessSample> {
         .map(|(pid, name, cpu_percent, memory_bytes)| ProcessSample {
             identity: identity(source, pid),
             name: name.into(),
+            title: None,
             cpu_percent,
             memory_bytes,
             disk_read_bytes_per_sec: Some(120_000),
             disk_write_bytes_per_sec: Some(48_000),
+            gpu_percent: None,
             exe_path: Some(format!("/opt/fixture/{name}")),
         })
         .collect();
@@ -76,10 +78,11 @@ pub fn snapshot(source: SourceKind, generation: u64, sequence: u64) -> SystemSna
         disk_write_bytes_per_sec: Some(4_000_000),
         gpu: Some(GpuMetrics {
             name: "Fixture GPU".into(),
-            temp_celsius: 61.0,
+            temp_celsius: Some(61.0),
             utilization_percent: Some(35.0),
             vram_bytes: Some((3 * GIB, 8 * GIB)),
         }),
+        sensor_celsius: None,
         processes: processes(source),
         simulated_exits: Vec::new(),
     }
@@ -113,92 +116,7 @@ pub fn overload_snapshot(source: SourceKind, generation: u64, sequence: u64) -> 
     s.ram_used_bytes = s.ram_total_bytes;
     s.swap_used_bytes = s.swap_total_bytes;
     if let Some(gpu) = &mut s.gpu {
-        gpu.temp_celsius = 91.0;
+        gpu.temp_celsius = Some(91.0);
     }
     s
-}
-
-/// A hand-built city with one building per top process, for renderer and scanner tests.
-pub fn city(width: u16, height: u16, tier: PsychosisTier) -> CityState {
-    let snap = snapshot(SourceKind::Demo, 1, 10);
-    let slots = usize::from(width / 13).clamp(1, TOP_PROCESS_COUNT);
-    let height_px = height * 2;
-    let buildings = (0..usize::from(width / 13))
-        .map(|i| Building {
-            id: i,
-            x: i as u16 * 13,
-            width: 12,
-            height_px: (height_px * (4 + (i as u16 % 3))) / 9,
-            window_cols: 5,
-            window_rows: height_px / 6,
-            window_seed: 77 + i as u64,
-            billboard: snap
-                .processes
-                .get(i)
-                .filter(|_| i < slots)
-                .map(|p| Billboard {
-                    slot_index: i,
-                    identity: p.identity.clone(),
-                    label: p.name.to_uppercase(),
-                    load_percent: p.cpu_percent,
-                    is_spiking: i == 0,
-                    blackout_remaining_ms: 0,
-                }),
-        })
-        .collect();
-    let index = match tier {
-        PsychosisTier::Baseline => 0.2,
-        PsychosisTier::Overclocked => 0.5,
-        PsychosisTier::SignalBleed => 0.7,
-        PsychosisTier::NeuralOverload => 0.93,
-    };
-    let breached = tier >= PsychosisTier::SignalBleed;
-    CityState {
-        width,
-        height,
-        elapsed_ms: 10_000,
-        buildings,
-        spinners: (0..6)
-            .map(|i| TrafficSpinner {
-                x: f32::from(width) * i as f32 / 6.0,
-                y_px: 2 + i as u16 * 2,
-                speed: if i % 2 == 0 { 14.0 } else { -9.0 },
-                trail_len: 5,
-                core_index: i,
-                hot: i == 0,
-            })
-            .collect(),
-        rain: (0..40)
-            .map(|i| RainDrop {
-                x: (i * 7 % width.max(1)) as f32,
-                y: (i * 3 % height.max(1)) as f32,
-                speed: 12.0,
-                slant: 0.4,
-            })
-            .collect(),
-        shuttles: vec![StreetShuttle {
-            x: 5.0,
-            speed: 20.0,
-            width: 6,
-            is_write: true,
-        }],
-        psychosis: PsychosisState {
-            index,
-            raw_index: index,
-            tier,
-            breach_reason: breached.then(|| "GPU THERMAL 84°C".into()),
-            suggestion: breached.then(|| {
-                (
-                    snap.processes[0].identity.clone(),
-                    snap.processes[0].name.clone(),
-                )
-            }),
-            neural_history: (0..NEURAL_HISTORY_LEN).map(|i| i as f32 / 64.0).collect(),
-        },
-        ram_ratio: 0.56,
-        swap_ratio: 0.12,
-        effective_temp_c: 61.0,
-        net_kbps: 970.0,
-        disk_mbps: 16.0,
-    }
 }

@@ -1,8 +1,5 @@
-//! Targeting, search and termination policy. Agent 4.
+//! Termination policy.
 
-mod fuzzy;
 mod killer;
-mod scanner;
 
-pub use killer::{ActionWorker, DemoTerminator, LiveTerminator};
-pub use scanner::OpticScanner;
+pub use killer::{ActionWorker, DemoTerminator, LiveTerminator, is_protected_name};

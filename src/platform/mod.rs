@@ -17,6 +17,9 @@ mod imp;
 #[path = "unsupported.rs"]
 mod imp;
 
+#[cfg(target_os = "linux")]
+pub mod windows_host;
+
 /// See `ProcessIdentity` for the meaning of the fields.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NativeIdentity {

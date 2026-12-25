@@ -1,15 +1,15 @@
-//! City physics and the Psychosis index. Agent 2.
+//! City physics and the load index.
 
 mod particles;
 mod psychosis;
-mod skyline;
+mod towers;
 
 pub use psychosis::PsychosisEvaluator;
 
 use crate::contracts::*;
 use particles::Particles;
-use skyline::Skyline;
 use std::time::Duration;
+use towers::Towers;
 
 /// Longer frames are skipped, not replayed, so a resumed laptop does not fast-forward.
 const MAX_STEP: Duration = Duration::from_millis(100);
@@ -44,7 +44,7 @@ pub struct CitySimulation {
     state: CityState,
     gate: SampleGate,
     evaluator: PsychosisEvaluator,
-    skyline: Skyline,
+    towers: Towers,
     particles: Particles,
     /// What [`displayed`] eases towards.
     targets: [f32; 5],
@@ -55,21 +55,18 @@ pub struct CitySimulation {
 }
 
 impl CitySimulation {
-    /// Same seed and size, same skyline.
     pub fn new(seed: u64, width: u16, height: u16) -> Self {
         let mut state = CityState {
             width,
             height,
             ..CityState::default()
         };
-        let mut skyline = Skyline::new(seed);
-        skyline.rebuild(&mut state.buildings, width, height);
         Particles::reserve(&mut state);
         Self {
             state,
             gate: SampleGate::default(),
             evaluator: PsychosisEvaluator::default(),
-            skyline,
+            towers: Towers::default(),
             particles: Particles::new(seed),
             targets: [0.0; 5],
             clock: Duration::ZERO,
@@ -78,15 +75,14 @@ impl CitySimulation {
         }
     }
 
-    /// Rebuilds the skyline for a new canvas, keeping billboard assignments and blackouts.
+    /// Every app keeps its slot, as far as there still is one.
     pub fn resize(&mut self, width: u16, height: u16) {
         if (width, height) == (self.state.width, self.state.height) {
             return;
         }
         self.state.width = width;
         self.state.height = height;
-        self.skyline
-            .rebuild(&mut self.state.buildings, width, height);
+        self.towers.place(&mut self.state);
         self.repopulate();
     }
 
@@ -95,35 +91,36 @@ impl CitySimulation {
         if on != self.reduced_motion {
             self.reduced_motion = on;
             self.jump_to_targets();
+            towers::settle(&mut self.state.towers);
             self.repopulate();
         }
     }
 
     /// Applies a sample. Repeats of the same `(generation, sequence)` are ignored, and a new
     /// generation drops all history first.
-    pub fn observe(&mut self, snapshot: &SystemSnapshot) {
+    pub fn observe(&mut self, snapshot: &SystemSnapshot, apps: &[AppUsage], metric: Metric) {
         let new_generation = match self.gate.admit(snapshot) {
             Admission::Repeat => return,
             Admission::Next => false,
             Admission::NewGeneration => true,
         };
         if new_generation {
-            self.skyline.clear(&mut self.state.buildings);
+            self.towers = Towers::default();
+            self.state.towers.clear();
             self.targets = [0.0; 5];
         }
         self.state
             .psychosis
             .clone_from(self.evaluator.observe(snapshot));
 
-        // Before the signs are rearranged, so the exiting one is still on its slot.
-        for identity in &snapshot.simulated_exits {
-            self.trigger_blackout(identity);
+        // Before the towers are rearranged, so the one that exits is still there.
+        let running: std::collections::HashSet<_> = apps.iter().map(|a| a.key.as_str()).collect();
+        for key in &snapshot.simulated_exits {
+            if !running.contains(key.as_str()) {
+                self.trigger_blackout(key);
+            }
         }
-        self.skyline.observe(
-            &mut self.state.buildings,
-            snapshot.top_processes(),
-            |identity| self.evaluator.is_spiking(identity),
-        );
+        self.arrange(snapshot, apps, metric);
 
         let [ram, swap, temp, net, disk] = &mut self.targets;
         *ram = snapshot.ram_ratio();
@@ -144,10 +141,28 @@ impl CitySimulation {
         if new_generation || self.reduced_motion {
             self.jump_to_targets();
         }
+        if new_generation && !self.reduced_motion {
+            // The city switches its lights on when the first reading arrives.
+            self.state.ram_ratio = 0.0;
+        }
 
         self.particles.observe(snapshot);
         if !self.reduced_motion {
             self.particles.retune_spinners(&mut self.state);
+        }
+    }
+
+    /// Gives the biggest `apps` by `metric` a tower. `apps` must belong to `snapshot`. Separate
+    /// from [`Self::observe`], because the user can sort by another column between samples.
+    pub fn arrange(&mut self, snapshot: &SystemSnapshot, apps: &[AppUsage], metric: Metric) {
+        let is_spiking = |app: &AppUsage| {
+            let mut members = app.members.iter();
+            members.any(|&i| self.evaluator.is_spiking(&snapshot.processes[i].identity))
+        };
+        self.towers
+            .observe(&mut self.state, snapshot, apps, metric, is_spiking);
+        if self.reduced_motion {
+            towers::settle(&mut self.state.towers);
         }
     }
 
@@ -157,7 +172,7 @@ impl CitySimulation {
         let before = self.unclamped.as_millis();
         self.unclamped += dt;
         let whole_ms = u16::try_from(self.unclamped.as_millis() - before).unwrap_or(u16::MAX);
-        skyline::advance_blackouts(&mut self.state.buildings, whole_ms);
+        towers::advance_blackouts(&mut self.state.towers, whole_ms);
         let dt = dt.min(MAX_STEP);
         self.clock += dt;
         self.state.elapsed_ms = self.clock.as_millis() as u64;
@@ -169,14 +184,15 @@ impl CitySimulation {
         for (value, target) in displayed(&mut self.state).into_iter().zip(self.targets) {
             *value = target + (*value - target) * remaining;
         }
+        for tower in &mut self.state.towers {
+            tower.height_px = tower.target_px + (tower.height_px - tower.target_px) * remaining;
+        }
         self.particles.step(&mut self.state, dt);
     }
 
-    /// Starts the rooftop blackout for a process whose exit was confirmed. Idempotent while
-    /// one is already running for that identity.
-    pub fn trigger_blackout(&mut self, identity: &ProcessIdentity) {
-        self.skyline
-            .trigger_blackout(&mut self.state.buildings, identity);
+    /// The lights of a tower go out, once it is confirmed that its app has ended.
+    pub fn trigger_blackout(&mut self, app_key: &str) {
+        self.towers.trigger_blackout(&mut self.state, app_key);
     }
 
     pub fn state(&self) -> &CityState {

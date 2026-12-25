@@ -1,4 +1,4 @@
-//! The Psychosis index: smoothing, hysteresis, spike detection and the breach wording.
+//! The load index: smoothing, hysteresis and spike detection.
 
 use super::{Admission, SampleGate};
 use crate::contracts::*;
@@ -48,14 +48,6 @@ impl ProcessHistory {
     }
 }
 
-#[derive(Clone, Copy)]
-enum Cause {
-    Cpu,
-    Ram,
-    Thermal,
-    Spike,
-}
-
 /// Sample-driven evaluator. Depends on samples only, never on frames or wall time.
 #[derive(Default)]
 pub struct PsychosisEvaluator {
@@ -83,24 +75,14 @@ impl PsychosisEvaluator {
         }
         self.record_processes(&snapshot.processes);
 
-        let spiker = first_max(&snapshot.processes, |p| self.processes[&p.identity].rise);
-        let thermal = snapshot.thermal();
-        let contributions = [
-            (
-                Cause::Cpu,
-                0.30 * unit(snapshot.cpu_total_percent.unwrap_or(0.0) / 100.0),
-            ),
-            (Cause::Ram, 0.30 * snapshot.ram_ratio()),
-            (
-                Cause::Thermal,
-                0.25 * thermal.map_or(0.0, |t| unit((t.celsius - 45.0) / 40.0)),
-            ),
-            (
-                Cause::Spike,
-                0.15 * spiker.map_or(0.0, |p| unit(self.processes[&p.identity].rise / FULL_SPIKE)),
-            ),
-        ];
-        let raw: f32 = contributions.iter().map(|(_, share)| share).sum();
+        let steepest = self.processes.values().map(|h| h.rise).fold(0.0, f32::max);
+        let raw = 0.30 * unit(snapshot.cpu_total_percent.unwrap_or(0.0) / 100.0)
+            + 0.30 * snapshot.ram_ratio()
+            + 0.25
+                * snapshot
+                    .thermal()
+                    .map_or(0.0, |t| unit((t.celsius - 45.0) / 40.0))
+            + 0.15 * unit(steepest / FULL_SPIKE);
 
         let state = &mut self.state;
         state.raw_index = raw;
@@ -115,41 +97,10 @@ impl PsychosisEvaluator {
         }
         state.neural_history.push(state.index);
 
-        if state.tier < PsychosisTier::SignalBleed {
-            state.breach_reason = None;
-            state.suggestion = None;
-            return &self.state;
-        }
-        let (cause, share) = contributions
-            .into_iter()
-            .fold((Cause::Cpu, 0.0), |a, b| if b.1 > a.1 { b } else { a });
-        // With nothing measurable the smoothed index can still be high: keep the last reason.
-        if share > 0.0 {
-            state.breach_reason = Some(match cause {
-                Cause::Cpu => format!("CPU LOAD {:.0}%", snapshot.cpu_total_percent.unwrap_or(0.0)),
-                Cause::Ram => format!("RAM SATURATION {:.0}%", snapshot.ram_ratio() * 100.0),
-                Cause::Thermal => thermal.map(thermal_reason).unwrap_or_default(),
-                Cause::Spike => spiker.map_or_else(String::new, |p| {
-                    format!(
-                        "CPU SPIKE: {} {:.0}%",
-                        p.name.to_uppercase(),
-                        p.cpu_percent.unwrap_or(0.0)
-                    )
-                }),
-            });
-        }
-        let suspect = match cause {
-            Cause::Spike => spiker,
-            Cause::Ram => first_max(&snapshot.processes, |p| p.memory_bytes as f32),
-            Cause::Cpu | Cause::Thermal => {
-                first_max(&snapshot.processes, |p| p.cpu_percent.unwrap_or(0.0))
-            }
-        };
-        state.suggestion = suspect.map(|p| (p.identity.clone(), p.name.clone()));
         &self.state
     }
 
-    /// Whether this process currently counts as spiking (drives the billboard flicker).
+    /// Whether this process currently counts as spiking (its tower's sign flickers).
     pub fn is_spiking(&self, identity: &ProcessIdentity) -> bool {
         self.processes
             .get(identity)
@@ -181,17 +132,6 @@ fn unit(value: f32) -> f32 {
     }
 }
 
-/// The highest-scoring process; ties go to the better-ranked one.
-fn first_max(
-    processes: &[ProcessSample],
-    score: impl Fn(&ProcessSample) -> f32,
-) -> Option<&ProcessSample> {
-    processes
-        .iter()
-        .rev()
-        .max_by(|a, b| score(a).total_cmp(&score(b)))
-}
-
 fn next_tier(current: PsychosisTier, index: f32) -> PsychosisTier {
     use PsychosisTier::*;
     const TIERS: [PsychosisTier; 4] = [Baseline, Overclocked, SignalBleed, NeuralOverload];
@@ -203,15 +143,6 @@ fn next_tier(current: PsychosisTier, index: f32) -> PsychosisTier {
         level -= 1;
     }
     TIERS[level]
-}
-
-fn thermal_reason(thermal: Thermal) -> String {
-    let source = if thermal.is_proxy {
-        "THERMAL PROXY"
-    } else {
-        "GPU THERMAL"
-    };
-    format!("{source} {:.0}°C", thermal.celsius)
 }
 
 #[cfg(test)]
@@ -385,98 +316,6 @@ mod tests {
         assert_eq!(next_tier(NeuralOverload, 0.4), Overclocked);
         let mut e = PsychosisEvaluator::default();
         assert_eq!(e.observe(&overload(0)).tier, NeuralOverload);
-    }
-
-    /// Observes `s` from a state already in the breach tiers.
-    fn breached(mut s: SystemSnapshot) -> PsychosisState {
-        let mut e = PsychosisEvaluator::default();
-        for i in 0..6 {
-            let mut o = overload(i);
-            for p in &mut o.processes {
-                p.cpu_percent = Some(1.0);
-            }
-            e.observe(&o);
-        }
-        s.sample_sequence = 6;
-        let state = e.observe(&s).clone();
-        assert!(state.tier >= SignalBleed, "{state:?}");
-        state
-    }
-
-    #[test]
-    fn the_strongest_contribution_names_the_breach() {
-        let base = || {
-            let mut s = overload(0);
-            for p in &mut s.processes {
-                p.cpu_percent = Some(2.0);
-            }
-            s
-        };
-        let reason = |s: SystemSnapshot| {
-            let state = breached(s);
-            (state.breach_reason.unwrap(), state.suggestion.unwrap().1)
-        };
-
-        let mut s = base();
-        s.cpu_total_percent = Some(97.0);
-        s.ram_used_bytes = 0;
-        s.processes[2].cpu_percent = Some(9.0);
-        let busiest = s.processes[2].name.clone();
-        assert_eq!(reason(s), ("CPU LOAD 97%".into(), busiest));
-
-        let mut s = base();
-        s.cpu_total_percent = Some(50.0);
-        s.ram_total_bytes = 1000;
-        s.ram_used_bytes = 940;
-        assert_eq!(reason(s), ("RAM SATURATION 94%".into(), "chrome".into()));
-
-        let mut s = base();
-        s.cpu_total_percent = Some(10.0);
-        s.ram_used_bytes = 0;
-        s.gpu.as_mut().unwrap().temp_celsius = 84.0;
-        assert_eq!(reason(s).0, "GPU THERMAL 84°C");
-
-        let mut s = base();
-        s.cpu_total_percent = Some(20.0);
-        s.ram_used_bytes = 0;
-        s.gpu = None;
-        let i = s.processes.iter().position(|p| p.name == "rustc").unwrap();
-        s.processes[i].cpu_percent = Some(92.0);
-        assert_eq!(reason(s), ("CPU SPIKE: RUSTC 92%".into(), "rustc".into()));
-    }
-
-    #[test]
-    fn a_thermal_proxy_is_labelled_as_one() {
-        let proxy = Thermal {
-            celsius: 88.0,
-            is_proxy: true,
-        };
-        assert_eq!(thermal_reason(proxy), "THERMAL PROXY 88°C");
-    }
-
-    #[test]
-    fn breach_details_exist_exactly_from_signal_bleed_up() {
-        let mut e = PsychosisEvaluator::default();
-        let blind = |i| {
-            let mut s = quiet(i, None);
-            s.cpu_total_percent = None;
-            s
-        };
-        let mut blind_breaches = 0;
-        for i in 0..40 {
-            let s = if i < 5 { overload(i) } else { blind(i) };
-            let state = e.observe(&s);
-            let expected = state.tier >= SignalBleed;
-            assert_eq!(state.breach_reason.is_some(), expected, "{i}");
-            assert_eq!(state.suggestion.is_some(), expected, "{i}");
-            if i >= 5 && expected {
-                // Nothing is measurable any more, so the last real reason stands.
-                assert_eq!(state.breach_reason.as_deref(), Some("CPU LOAD 100%"));
-                blind_breaches += 1;
-            }
-        }
-        assert!(blind_breaches > 0);
-        assert_eq!(e.state().tier, Baseline);
     }
 
     #[test]

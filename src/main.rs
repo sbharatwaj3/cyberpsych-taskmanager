@@ -2,7 +2,7 @@ use clap::Parser;
 use cyberpsych::app::{App, Options};
 use cyberpsych::contracts::{TermCaps, ThemeId};
 use cyberpsych::optic::{ActionWorker, DemoTerminator, LiveTerminator};
-use cyberpsych::platform::OsBackend;
+use cyberpsych::platform::{OsBackend, ProcessBackend};
 use cyberpsych::terminal::{TerminalGuard, background_panic};
 use cyberpsych::worker::TelemetryWorker;
 use ratatui::crossterm::event::{self, Event};
@@ -15,7 +15,7 @@ const OBSERVE_EXIT_FOR: Duration = Duration::from_secs(10);
 /// Redraw interval while nothing animates.
 const STILL_FRAME: Duration = Duration::from_millis(250);
 
-/// Your machine as a neon city: a live system monitor that glitches out under load.
+/// Your task manager as a neon city: see what is slowing the machine down, and end it.
 #[derive(Parser)]
 #[command(version)]
 struct Cli {
@@ -34,6 +34,9 @@ struct Cli {
     /// No particles, glitches or slides; every reading stays visible
     #[arg(long)]
     reduced_motion: bool,
+    /// Inside WSL: watch the Linux guest instead of Windows
+    #[arg(long)]
+    guest: bool,
     /// Draw with ASCII characters only
     #[arg(long)]
     ascii: bool,
@@ -60,6 +63,26 @@ fn detect_caps(ascii: bool) -> TermCaps {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn can_reach_windows_host() -> bool {
+    cyberpsych::platform::windows_host::is_available()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn can_reach_windows_host() -> bool {
+    false
+}
+
+/// Must match the telemetry source: a PID means nothing on the other side.
+fn live_backend(windows_host: bool) -> Box<dyn ProcessBackend> {
+    #[cfg(target_os = "linux")]
+    if windows_host {
+        return Box::new(cyberpsych::platform::windows_host::WindowsHostBackend::new());
+    }
+    let _ = windows_host;
+    Box::new(OsBackend)
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match run(&cli) {
@@ -74,9 +97,13 @@ fn main() -> ExitCode {
 
 fn run(cli: &Cli) -> io::Result<()> {
     let mut guard = TerminalGuard::enter()?;
+    let windows_host = !cli.guest && can_reach_windows_host();
     let kills = cyberpsych::contracts::DemoKillSwitch::default();
     let actions = ActionWorker::spawn(
-        Box::new(LiveTerminator::new(Box::new(OsBackend), OBSERVE_EXIT_FOR)),
+        Box::new(LiveTerminator::new(
+            live_backend(windows_host),
+            OBSERVE_EXIT_FOR,
+        )),
         Box::new(DemoTerminator::new(kills.clone())),
     );
     let options = Options {
@@ -88,7 +115,7 @@ fn run(cli: &Cli) -> io::Result<()> {
     };
     let mut app = App::new(options, actions);
     let mut control = app.control();
-    let worker = TelemetryWorker::spawn(control, cli.seed, kills)?;
+    let worker = TelemetryWorker::spawn(control, cli.seed, kills, windows_host)?;
     let frame_time = Duration::from_nanos(1_000_000_000 / cli.fps);
 
     let mut last = Instant::now();
@@ -113,8 +140,10 @@ fn run(cli: &Cli) -> io::Result<()> {
         };
         let mut deadline = now + interval;
         while event::poll(deadline.saturating_duration_since(Instant::now()))? {
-            if let Event::Key(key) = event::read()? {
-                app.on_key(key, Instant::now());
+            match event::read()? {
+                Event::Key(key) => app.on_key(key, Instant::now()),
+                Event::Mouse(mouse) => app.on_mouse(mouse),
+                _ => {}
             }
             if app.control() != control {
                 control = app.control();

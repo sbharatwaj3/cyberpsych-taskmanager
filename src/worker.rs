@@ -44,9 +44,21 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl TelemetryWorker {
-    pub fn spawn(control: PollControl, seed: u64, kills: DemoKillSwitch) -> std::io::Result<Self> {
+    /// `windows_host`: from inside WSL, watch Windows instead of the Linux guest.
+    pub fn spawn(
+        control: PollControl,
+        seed: u64,
+        kills: DemoKillSwitch,
+        windows_host: bool,
+    ) -> std::io::Result<Self> {
+        #[cfg(not(target_os = "linux"))]
+        let _ = windows_host;
         Self::spawn_with(control, move |c| -> Box<dyn TelemetrySource> {
             match c.kind {
+                #[cfg(target_os = "linux")]
+                SourceKind::Live if windows_host => {
+                    Box::new(crate::telemetry::WindowsHostSource::new(c.generation))
+                }
                 SourceKind::Live => Box::new(LiveTelemetrySource::new(c.generation)),
                 SourceKind::Demo => {
                     lock(&kills).clear();
@@ -129,15 +141,14 @@ fn poll_loop(
         if now < due {
             continue;
         }
-        if !(active.paused && active.kind == SourceKind::Demo) {
-            let captured = Instant::now();
-            let snapshot = Arc::new(source.sample());
-            let sample = Published {
-                snapshot,
+        if !(active.paused && active.kind == SourceKind::Demo)
+            && let Some(snapshot) = source.sample()
+        {
+            *lock(&shared.latest) = Some(Published {
+                snapshot: Arc::new(snapshot),
                 label: source.source_name(),
-                captured,
-            };
-            *lock(&shared.latest) = Some(sample);
+                captured: Instant::now(),
+            });
         }
         // Keep the cadence, but after a stall start over instead of bursting to catch up. Half an
         // interval also stays above the shortest gap over which CPU can be measured.
@@ -156,14 +167,14 @@ mod tests {
     }
 
     impl TelemetrySource for Fake {
-        fn sample(&mut self) -> SystemSnapshot {
+        fn sample(&mut self) -> Option<SystemSnapshot> {
             assert!(self.control.generation != 666, "simulated source failure");
             self.sequence += 1;
-            fixtures::snapshot(
+            Some(fixtures::snapshot(
                 self.control.kind,
                 self.control.generation,
                 self.sequence - 1,
-            )
+            ))
         }
         fn source_name(&self) -> &'static str {
             "FAKE"

@@ -25,11 +25,15 @@ pub struct ProcessSample {
     pub identity: ProcessIdentity,
     /// Already passed through [`super::sanitize`].
     pub name: String,
+    /// What the publisher calls it, e.g. `Google Chrome`. Sanitized.
+    pub title: Option<String>,
     /// One-logical-core scale: a process saturating four cores reads 400. `None` in warmup.
     pub cpu_percent: Option<f32>,
     pub memory_bytes: u64,
     pub disk_read_bytes_per_sec: Option<u64>,
     pub disk_write_bytes_per_sec: Option<u64>,
+    /// 0..=100 of the GPU engine it uses most.
+    pub gpu_percent: Option<f32>,
     /// Already passed through [`super::sanitize`].
     pub exe_path: Option<String>,
 }
@@ -58,7 +62,7 @@ pub fn sort_by_rank(processes: &mut [ProcessSample], ram_total_bytes: u64) {
 #[derive(Debug, Clone, PartialEq)]
 pub struct GpuMetrics {
     pub name: String,
-    pub temp_celsius: f32,
+    pub temp_celsius: Option<f32>,
     pub utilization_percent: Option<f32>,
     /// `(used, total)`.
     pub vram_bytes: Option<(u64, u64)>,
@@ -68,11 +72,9 @@ pub struct GpuMetrics {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Thermal {
     pub celsius: f32,
-    /// True when derived from CPU load, not a sensor. The UI must say "PROXY".
+    /// True when derived from CPU load, not a sensor. The UI must say that it is an estimate.
     pub is_proxy: bool,
 }
-
-pub const TOP_PROCESS_COUNT: usize = 8;
 
 /// Generations are handed out this far apart per mode switch, so a source may add small
 /// increments of its own (the demo adds one per 45 s cycle) without colliding.
@@ -102,10 +104,12 @@ pub struct SystemSnapshot {
     pub disk_read_bytes_per_sec: Option<u64>,
     pub disk_write_bytes_per_sec: Option<u64>,
     pub gpu: Option<GpuMetrics>,
+    /// The machine's own thermal sensor, used when the GPU reports no temperature.
+    pub sensor_celsius: Option<f32>,
     /// Every non-idle process, ordered by [`sort_by_rank`].
     pub processes: Vec<ProcessSample>,
-    /// Processes the demo script removed in this sample. Always empty for live sources.
-    pub simulated_exits: Vec<ProcessIdentity>,
+    /// Keys of the apps the demo script ended in this sample. Always empty for live sources.
+    pub simulated_exits: Vec<String>,
 }
 
 fn ratio(used: u64, total: u64) -> f32 {
@@ -125,15 +129,12 @@ impl SystemSnapshot {
         ratio(self.swap_used_bytes, self.swap_total_bytes)
     }
 
-    pub fn top_processes(&self) -> &[ProcessSample] {
-        &self.processes[..self.processes.len().min(TOP_PROCESS_COUNT)]
-    }
-
-    /// GPU sensor if present, else `38 + cpu * 0.52` labelled as a proxy, else `None`.
+    /// GPU sensor, else machine sensor, else `38 + cpu * 0.52` labelled as a proxy, else `None`.
     pub fn thermal(&self) -> Option<Thermal> {
-        if let Some(gpu) = &self.gpu {
+        let gpu = self.gpu.as_ref().and_then(|g| g.temp_celsius);
+        if let Some(celsius) = gpu.or(self.sensor_celsius) {
             return Some(Thermal {
-                celsius: gpu.temp_celsius,
+                celsius,
                 is_proxy: false,
             });
         }
@@ -146,8 +147,9 @@ impl SystemSnapshot {
 
 /// Called once per second on the polling worker, never on the UI thread.
 pub trait TelemetrySource: Send {
-    fn sample(&mut self) -> SystemSnapshot;
-    /// Shown in the header, e.g. `LIVE`, `LIVE // WSL GUEST`, `DEMO`.
+    /// `None` when the source has no answer right now; the screen then turns stale.
+    fn sample(&mut self) -> Option<SystemSnapshot>;
+    /// Shown in the header, e.g. `Windows`, `Linux`, `Demo`.
     fn source_name(&self) -> &'static str;
 }
 
@@ -178,6 +180,11 @@ mod tests {
         );
         s.cpu_total_percent = None;
         assert_eq!(s.thermal(), None);
+        s.sensor_celsius = Some(45.0);
+        assert_eq!(
+            s.thermal().map(|t| (t.celsius, t.is_proxy)),
+            Some((45.0, false))
+        );
     }
 
     #[test]

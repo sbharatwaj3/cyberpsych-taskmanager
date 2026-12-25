@@ -52,6 +52,10 @@ const OBSERVE_SLICE: Duration = Duration::from_millis(100);
 
 const DEMO_QUEUE_LEN: usize = 4;
 
+/// An app's later processes are left alone after this long, so that nothing is ended well after
+/// the user confirmed it.
+const TASK_LIMIT: Duration = Duration::from_secs(15);
+
 thread_local! {
     /// Set on the action worker's threads. `ProcessTerminator` has no cancellation argument,
     /// so this is how a running observation learns that the worker is being dropped.
@@ -62,7 +66,8 @@ fn shutting_down() -> bool {
     SHUTDOWN.with(|s| s.get().is_some_and(|flag| flag.load(Ordering::Relaxed)))
 }
 
-fn is_protected_name(name: &str) -> bool {
+/// Whether a program of this name keeps the machine, the session or this terminal alive.
+pub fn is_protected_name(name: &str) -> bool {
     let name = name.trim().to_lowercase();
     let name = name.strip_suffix(".exe").unwrap_or(&name);
     name.is_empty()
@@ -121,8 +126,8 @@ impl LiveTerminator {
         if PROTECTED_PIDS.contains(&target.pid) || is_protected_name(&request.displayed_name) {
             return Err(protected("system or session process"));
         }
-        if target.pid == std::process::id() || self.backend.lineage().contains(&target.pid) {
-            return Err(protected("CYBERPSYCH runs inside it"));
+        if self.backend.lineage().contains(&target.pid) {
+            return Err(protected("this monitor runs inside it"));
         }
         match self.backend.current_owner() {
             None => return Err(protected("current user unknown")),
@@ -222,12 +227,12 @@ impl ProcessTerminator for DemoTerminator {
     }
 }
 
-/// Runs terminators off the UI thread and routes by `request.identity.source`. Each source has
+/// Runs terminators off the UI thread and routes by `task.source`. Each source has
 /// its own thread, so the demo stays usable while a live target is being observed.
 pub struct ActionWorker {
-    live: SyncSender<FlatlineRequest>,
-    demo: SyncSender<FlatlineRequest>,
-    reports: Receiver<FlatlineReport>,
+    live: SyncSender<EndTask>,
+    demo: SyncSender<EndTask>,
+    reports: Receiver<EndReport>,
     /// From `submit` until `try_report` hands out the final outcome. A second live request is
     /// refused meanwhile: queued, it would fire long after the user confirmed it.
     live_outstanding: Cell<bool>,
@@ -256,11 +261,11 @@ impl ActionWorker {
 
     /// Never blocks. False when another live request is outstanding, the bounded queue is full
     /// or the worker is gone; the request was then not and will not be executed.
-    pub fn submit(&self, request: FlatlineRequest) -> bool {
-        match request.identity.source {
-            SourceKind::Demo => self.demo.try_send(request).is_ok(),
+    pub fn submit(&self, task: EndTask) -> bool {
+        match task.source {
+            SourceKind::Demo => self.demo.try_send(task).is_ok(),
             SourceKind::Live => {
-                let sent = !self.live_outstanding.get() && self.live.try_send(request).is_ok();
+                let sent = !self.live_outstanding.get() && self.live.try_send(task).is_ok();
                 if sent {
                     self.live_outstanding.set(true);
                 }
@@ -270,11 +275,9 @@ impl ActionWorker {
     }
 
     /// Never blocks.
-    pub fn try_report(&self) -> Option<FlatlineReport> {
+    pub fn try_report(&self) -> Option<EndReport> {
         let report = self.reports.try_recv().ok()?;
-        if report.request.identity.source == SourceKind::Live
-            && report.outcome != KillOutcome::Pending
-        {
+        if report.task.source == SourceKind::Live && report.outcome != KillOutcome::Pending {
             self.live_outstanding.set(false);
         }
         Some(report)
@@ -292,9 +295,9 @@ fn spawn_lane(
     name: &str,
     queue_len: usize,
     mut terminator: Box<dyn ProcessTerminator>,
-    outbox: SyncSender<FlatlineReport>,
+    outbox: SyncSender<EndReport>,
     shutdown: Arc<AtomicBool>,
-) -> SyncSender<FlatlineRequest> {
+) -> SyncSender<EndTask> {
     let (requests, inbox) = sync_channel(queue_len);
     // If the OS refuses a thread, the closure is dropped with `inbox` and `submit` returns
     // false from then on.
@@ -302,42 +305,65 @@ fn spawn_lane(
         .name(name.into())
         .spawn(move || {
             SHUTDOWN.with(|s| s.set(shutdown)).ok();
-            for request in inbox {
+            for task in inbox {
                 // The channel still hands out queued requests after the sender is dropped.
                 if shutting_down() {
                     return;
                 }
-                run(&mut *terminator, &request, &outbox);
+                run(&mut *terminator, &task, &outbox);
             }
         });
     requests
 }
 
-/// Always ends with a final outcome, even if the terminator panics or gives none.
-fn run(
-    terminator: &mut dyn ProcessTerminator,
-    request: &FlatlineRequest,
-    outbox: &SyncSender<FlatlineReport>,
-) {
-    let report = |outcome| {
+/// Ends the targets one after the other. Always gives a final outcome, even if the terminator
+/// panics or gives none.
+fn run(terminator: &mut dyn ProcessTerminator, task: &EndTask, outbox: &SyncSender<EndReport>) {
+    let report = |outcome, ended| {
         // Fails only when the UI is gone and nobody is left to tell.
-        let _ = outbox.send(FlatlineReport {
-            request: request.clone(),
+        let _ = outbox.send(EndReport {
+            task: task.clone(),
             outcome,
+            ended,
         });
     };
-    let mut finished = false;
-    let _ = catch_unwind(AssertUnwindSafe(|| {
-        terminator.terminate(request, &mut |outcome| {
-            finished |= outcome != KillOutcome::Pending;
-            report(outcome);
-        });
-    }));
-    if !finished {
-        report(KillOutcome::Failed {
-            error: "termination worker crashed".into(),
-        });
+    let started = Instant::now();
+    let (mut accepted, mut ended, mut problem) = (false, 0, None);
+    for request in &task.targets {
+        if shutting_down() || started.elapsed() > TASK_LIMIT {
+            let error = "stopped before all of it was ended".into();
+            problem.get_or_insert(KillOutcome::Failed { error });
+            break;
+        }
+        let mut last = None;
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            terminator.terminate(request, &mut |outcome| {
+                if outcome != KillOutcome::Pending {
+                    last = Some(outcome);
+                } else if !std::mem::replace(&mut accepted, true) {
+                    report(KillOutcome::Pending, 0);
+                }
+            });
+        }));
+        match last {
+            Some(KillOutcome::Flatlined) => ended += 1,
+            // Usual for the helpers of an app whose main process has just ended.
+            Some(KillOutcome::AlreadyExited) => {}
+            Some(other) => {
+                problem.get_or_insert(other);
+            }
+            None => {
+                let error = "termination worker crashed".into();
+                problem.get_or_insert(KillOutcome::Failed { error });
+            }
+        }
     }
+    let outcome = problem.unwrap_or(if ended > 0 {
+        KillOutcome::Flatlined
+    } else {
+        KillOutcome::AlreadyExited
+    });
+    report(outcome, ended);
 }
 
 #[cfg(test)]
@@ -467,6 +493,20 @@ mod tests {
         }
     }
 
+    fn task(requests: Vec<FlatlineRequest>) -> EndTask {
+        EndTask {
+            app_key: "rustc".into(),
+            title: "rustc".into(),
+            source: requests[0].identity.source,
+            source_generation: 1,
+            targets: requests,
+        }
+    }
+
+    fn one(source: SourceKind) -> EndTask {
+        task(vec![request(source)])
+    }
+
     fn named(name: &str) -> FlatlineRequest {
         FlatlineRequest {
             displayed_name: name.into(),
@@ -550,11 +590,6 @@ mod tests {
             ("pid 0", Fake::default(), with(|i| i.pid = 0)),
             ("pid 1", Fake::default(), with(|i| i.pid = 1)),
             ("pid 4", Fake::default(), with(|i| i.pid = 4)),
-            (
-                "this process, even if lineage omits it",
-                Fake::default(),
-                with(|i| i.pid = std::process::id()),
-            ),
             (
                 "ancestor",
                 Fake {
@@ -798,7 +833,7 @@ mod tests {
     }
 
     /// Waits for a report without sleeping a fixed time.
-    fn next_report(worker: &ActionWorker) -> FlatlineReport {
+    fn next_report(worker: &ActionWorker) -> EndReport {
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline {
             if let Some(report) = worker.try_report() {
@@ -821,15 +856,15 @@ mod tests {
         let (fake, kills) = (Fake::default(), DemoKillSwitch::default());
         let worker = worker(&fake, LONG, &kills);
 
-        assert!(worker.submit(request(SourceKind::Demo)));
+        assert!(worker.submit(one(SourceKind::Demo)));
         assert_eq!(next_report(&worker).outcome, KillOutcome::Pending);
         let last = next_report(&worker);
         assert_eq!(last.outcome, KillOutcome::Flatlined);
-        assert_eq!(last.request, request(SourceKind::Demo));
+        assert_eq!(last.task, one(SourceKind::Demo));
         assert!(fake.log.lock().unwrap().is_empty(), "demo reached the OS");
 
         kills.lock().unwrap().clear();
-        assert!(worker.submit(request(SourceKind::Live)));
+        assert!(worker.submit(one(SourceKind::Live)));
         assert_eq!(next_report(&worker).outcome, KillOutcome::Pending);
         assert_eq!(next_report(&worker).outcome, KillOutcome::Flatlined);
         assert!(kills.lock().unwrap().is_empty(), "live reached the demo");
@@ -845,7 +880,7 @@ mod tests {
             ..Fake::default()
         };
         let worker = worker(&fake, LONG, &DemoKillSwitch::default());
-        assert!(worker.submit(request(SourceKind::Live)));
+        assert!(worker.submit(one(SourceKind::Live)));
         assert_eq!(next_report(&worker).outcome, KillOutcome::Pending);
 
         let start = Instant::now();
@@ -883,20 +918,20 @@ mod tests {
             Box::new(Gate(started, gate)),
             Box::new(DemoTerminator::new(DemoKillSwitch::default())),
         );
-        assert!(worker.submit(request(SourceKind::Live)));
-        assert!(!worker.submit(request(SourceKind::Live)), "not started yet");
+        assert!(worker.submit(one(SourceKind::Live)));
+        assert!(!worker.submit(one(SourceKind::Live)), "not started yet");
         on_start.recv_timeout(Duration::from_secs(5)).unwrap();
-        assert!(!worker.submit(request(SourceKind::Live)), "being observed");
+        assert!(!worker.submit(one(SourceKind::Live)), "being observed");
 
-        assert!(worker.submit(request(SourceKind::Demo)));
-        assert_eq!(next_report(&worker).request, request(SourceKind::Demo));
+        assert!(worker.submit(one(SourceKind::Demo)));
+        assert_eq!(next_report(&worker).task, one(SourceKind::Demo));
         assert_eq!(next_report(&worker).outcome, KillOutcome::Flatlined);
-        assert!(!worker.submit(request(SourceKind::Live)), "demo freed it");
+        assert!(!worker.submit(one(SourceKind::Live)), "demo freed it");
 
         drop(go);
-        assert_eq!(next_report(&worker).request, request(SourceKind::Live));
+        assert_eq!(next_report(&worker).task, one(SourceKind::Live));
         assert_eq!(on_start.try_iter().count(), 0, "a refused request ran");
-        assert!(worker.submit(request(SourceKind::Live)));
+        assert!(worker.submit(one(SourceKind::Live)));
         assert_eq!(next_report(&worker).outcome, KillOutcome::Flatlined);
     }
 
@@ -904,12 +939,12 @@ mod tests {
     fn a_full_queue_refuses_and_a_dropped_worker_runs_nothing_more() {
         let ((started, on_start), (go, gate)) = (channel(), channel());
         let worker = ActionWorker::spawn(Box::new(Panics), Box::new(Gate(started, gate)));
-        assert!(worker.submit(request(SourceKind::Demo)));
+        assert!(worker.submit(one(SourceKind::Demo)));
         on_start.recv_timeout(Duration::from_secs(5)).unwrap();
         for _ in 0..4 {
-            assert!(worker.submit(request(SourceKind::Demo)));
+            assert!(worker.submit(one(SourceKind::Demo)));
         }
-        assert!(!worker.submit(request(SourceKind::Demo)));
+        assert!(!worker.submit(one(SourceKind::Demo)));
         drop(worker);
         drop(go);
         assert_eq!(
@@ -930,7 +965,7 @@ mod tests {
     fn a_missing_outcome_does_not_lock_out_later_requests() {
         let worker = ActionWorker::spawn(Box::new(Silent), Box::new(Silent));
         for _ in 0..2 {
-            assert!(worker.submit(request(SourceKind::Live)));
+            assert!(worker.submit(one(SourceKind::Live)));
             assert!(matches!(
                 next_report(&worker).outcome,
                 KillOutcome::Failed { .. }
@@ -954,13 +989,13 @@ mod tests {
             Box::new(Panics),
             Box::new(DemoTerminator::new(DemoKillSwitch::default())),
         );
-        assert!(worker.submit(request(SourceKind::Live)));
+        assert!(worker.submit(one(SourceKind::Live)));
         assert_eq!(next_report(&worker).outcome, KillOutcome::Pending);
         assert!(matches!(
             next_report(&worker).outcome,
             KillOutcome::Failed { .. }
         ));
-        assert!(worker.submit(request(SourceKind::Demo)));
+        assert!(worker.submit(one(SourceKind::Demo)));
         assert_eq!(next_report(&worker).outcome, KillOutcome::Pending);
         assert_eq!(next_report(&worker).outcome, KillOutcome::Flatlined);
     }
@@ -1010,5 +1045,51 @@ mod tests {
         child.wait().expect("reap child");
         assert_eq!(outcomes, [KillOutcome::Pending, KillOutcome::Flatlined]);
         assert!(!survived);
+    }
+
+    /// Answers per PID, in the order asked.
+    struct Scripted(Vec<(u32, KillOutcome)>);
+
+    impl ProcessTerminator for Scripted {
+        fn terminate(&mut self, r: &FlatlineRequest, report: &mut dyn FnMut(KillOutcome)) {
+            let (pid, outcome) = self.0.remove(0);
+            assert_eq!(pid, r.identity.pid);
+            if matches!(outcome, KillOutcome::Flatlined | KillOutcome::StillRunning) {
+                report(KillOutcome::Pending);
+            }
+            report(outcome);
+        }
+    }
+
+    #[test]
+    fn an_app_is_ended_as_one_task_with_one_answer() {
+        use KillOutcome::*;
+        for (script, outcome, ended) in [
+            (vec![Flatlined, AlreadyExited, Flatlined], Flatlined, 2),
+            (
+                vec![Flatlined, PermissionDenied, Flatlined],
+                PermissionDenied,
+                2,
+            ),
+            (
+                vec![AlreadyExited, AlreadyExited, AlreadyExited],
+                AlreadyExited,
+                0,
+            ),
+        ] {
+            let was_accepted = script.contains(&Flatlined);
+            let script = (1..).zip(script).collect();
+            let worker = ActionWorker::spawn(Box::new(Scripted(script)), Box::new(Silent));
+            let requests = (1..=3).map(|pid| FlatlineRequest {
+                identity: fixtures::identity(SourceKind::Live, pid),
+                ..request(SourceKind::Live)
+            });
+            assert!(worker.submit(task(requests.collect())));
+            if was_accepted {
+                assert_eq!(next_report(&worker).outcome, Pending);
+            }
+            let last = next_report(&worker);
+            assert_eq!((last.outcome, last.ended), (outcome, ended));
+        }
     }
 }

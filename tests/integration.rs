@@ -8,7 +8,10 @@ use cyberpsych::telemetry::{DEMO_CYCLE_SECS, DemoStressTelemetrySource};
 use cyberpsych::worker::Published;
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
-use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::crossterm::event::{
+    KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
+use ratatui::layout::Rect;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -82,7 +85,7 @@ impl Rig {
     }
 
     fn demo_second(&mut self) {
-        let s = self.demo.sample();
+        let s = self.demo.sample().unwrap();
         self.feed(s);
         self.run_frames(1.0);
     }
@@ -104,6 +107,26 @@ impl Rig {
         self.app.on_key(key, self.now);
     }
 
+    /// Asks to end the selected app.
+    fn delete(&mut self) {
+        self.now += Duration::from_millis(200);
+        let key = KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE);
+        self.app.on_key(key, self.now);
+    }
+
+    fn click(&mut self, x: u16, y: u16) {
+        self.app.on_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: x,
+            row: y,
+            modifiers: KeyModifiers::NONE,
+        });
+    }
+
+    fn layout(&self) -> ScreenLayout {
+        screen_layout(Rect::new(0, 0, self.size.0, self.size.1), ViewMode::Split)
+    }
+
     fn tier(&self) -> PsychosisTier {
         self.app.city().psychosis.tier
     }
@@ -115,17 +138,12 @@ impl Rig {
     }
 
     /// The action worker is a real thread, so give it real time to answer.
-    fn await_blackout(&mut self) -> Option<ProcessIdentity> {
+    fn await_blackout(&mut self) -> Option<String> {
         for _ in 0..400 {
             self.app.frame(self.now, Duration::ZERO);
-            let dark = self
-                .app
-                .city()
-                .buildings
-                .iter()
-                .find_map(|b| b.billboard.as_ref().filter(|b| b.blackout_remaining_ms > 0));
-            if let Some(b) = dark {
-                return Some(b.identity.clone());
+            let mut towers = self.app.city().towers.iter();
+            if let Some(t) = towers.find(|t| t.blackout_remaining_ms > 0) {
+                return Some(t.app_key.clone());
             }
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -174,10 +192,14 @@ fn every_tier_draws_at_both_reference_sizes() {
             let screen = rig.screen();
             assert!(
                 screen.contains("CPU"),
-                "footer missing at {size:?}\n{screen}"
+                "totals missing at {size:?}\n{screen}"
             );
-            if rig.tier() >= PsychosisTier::SignalBleed {
-                assert!(screen.contains("BREACH"), "no breach banner\n{screen}");
+            if rig.tier() == PsychosisTier::NeuralOverload {
+                assert!(
+                    screen.contains("RED_CIRCUIT"),
+                    "culprit not named\n{screen}"
+                );
+                assert!(screen.contains("Overloaded"), "{screen}");
             }
             seen.insert(rig.tier());
         }
@@ -189,15 +211,11 @@ fn every_tier_draws_at_both_reference_sizes() {
 fn the_scripted_exit_blacks_out_a_sign_for_a_second_and_a_half() {
     let mut rig = Rig::new(true, (100, 30), 30);
     let dark = |rig: &Rig| {
-        rig.app
-            .city()
-            .buildings
-            .iter()
-            .filter_map(|b| b.billboard.as_ref())
-            .any(|b| b.blackout_remaining_ms > 0)
+        let mut towers = rig.app.city().towers.iter();
+        towers.any(|t| t.blackout_remaining_ms > 0)
     };
     for _ in 0..DEMO_CYCLE_SECS {
-        let s = rig.demo.sample();
+        let s = rig.demo.sample().unwrap();
         let scripted = !s.simulated_exits.is_empty();
         rig.feed(s);
         if scripted {
@@ -214,37 +232,33 @@ fn the_scripted_exit_blacks_out_a_sign_for_a_second_and_a_half() {
 }
 
 #[test]
-fn a_demo_flatline_removes_one_synthetic_process_and_never_goes_live() {
+fn ending_a_demo_app_removes_it_and_never_goes_live() {
     let mut rig = Rig::new(true, (100, 30), 15);
     for _ in 0..12 {
         rig.demo_second();
     }
-    rig.press(' ');
-    rig.press('K');
-    let request = rig
-        .app
-        .optic()
-        .pending_flatline
-        .clone()
-        .expect("confirmation open");
-    assert!(rig.screen().contains("[Y/N]"));
+    rig.delete();
+    let task = rig.app.tasks().confirm.clone().expect("question open");
+    assert!(rig.screen().contains("No real program is touched"));
     rig.press('y');
-    assert_eq!(rig.await_blackout(), Some(request.identity.clone()));
-    let next = rig.demo.sample();
+    assert_eq!(rig.await_blackout(), Some(task.app_key.clone()));
+    let next = rig.demo.sample().unwrap();
     assert!(
         next.processes
             .iter()
-            .all(|p| p.identity != request.identity)
+            .all(|p| app_key(&p.name) != task.app_key)
     );
     assert_eq!(rig.live_calls.load(Ordering::SeqCst), 0);
 }
 
 #[test]
-fn a_live_confirmation_submits_exactly_once_whatever_is_pressed() {
+fn a_live_confirmation_ends_each_process_once_whatever_is_pressed() {
     let mut rig = Rig::new(false, (100, 30), 15);
     rig.live(0);
-    rig.press(' ');
-    rig.press('K');
+    rig.press('j');
+    rig.delete();
+    let task = rig.app.tasks().confirm.clone().expect("question open");
+    assert_eq!((task.app_key.as_str(), task.targets.len()), ("chrome", 2));
     // Terminals that do report repeats; the others are covered by the next test.
     let held = KeyEvent {
         kind: KeyEventKind::Repeat,
@@ -252,28 +266,27 @@ fn a_live_confirmation_submits_exactly_once_whatever_is_pressed() {
     };
     rig.app.on_key(held, rig.now);
     assert!(
-        rig.app.optic().pending_flatline.is_some(),
+        rig.app.tasks().confirm.is_some(),
         "a held key must not confirm"
     );
     for _ in 0..5 {
         rig.press('y');
     }
-    assert!(rig.await_blackout().is_some());
-    assert_eq!(rig.live_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(rig.await_blackout().as_deref(), Some("chrome"));
+    assert_eq!(rig.live_calls.load(Ordering::SeqCst), 2);
 }
 
 #[test]
-fn anything_that_invalidates_the_target_cancels_the_confirmation() {
+fn anything_that_invalidates_the_target_withdraws_the_question() {
     let open = || {
         let mut rig = Rig::new(false, (100, 30), 15);
         rig.live(0);
-        rig.press(' ');
-        rig.press('K');
-        assert!(rig.app.optic().pending_flatline.is_some());
+        rig.delete();
+        assert!(rig.app.tasks().confirm.is_some());
         rig
     };
     let cancelled = |rig: &mut Rig, why: &str| {
-        assert!(rig.app.optic().pending_flatline.is_none(), "{why}");
+        assert!(rig.app.tasks().confirm.is_none(), "{why}");
         rig.press('y');
         std::thread::sleep(Duration::from_millis(20));
         assert_eq!(rig.live_calls.load(Ordering::SeqCst), 0, "{why}");
@@ -281,18 +294,18 @@ fn anything_that_invalidates_the_target_cancels_the_confirmation() {
 
     let mut rig = open();
     rig.app.resize(50, 12);
-    cancelled(&mut rig, "terminal too small");
+    cancelled(&mut rig, "window too small");
 
     let mut rig = open();
     rig.run_frames(STALE_AFTER.as_secs_f32() + 0.5);
     cancelled(&mut rig, "stale data");
-    assert!(rig.screen().contains("STALE"));
+    assert!(rig.screen().contains("Not updating"));
 
     let mut rig = open();
-    let target = rig.app.optic().pending_flatline.clone().unwrap().identity;
+    let task = rig.app.tasks().confirm.clone().unwrap();
     let mut s = fixtures::snapshot(SourceKind::Live, rig.app.control().generation, 1);
     for p in &mut s.processes {
-        if p.identity == target {
+        if p.identity == task.targets[0].identity {
             // Same PID, different process.
             p.identity.creation_id = Some(5);
         }
@@ -302,21 +315,49 @@ fn anything_that_invalidates_the_target_cancels_the_confirmation() {
 }
 
 #[test]
-fn a_rank_change_does_not_retarget_the_confirmation() {
-    let mut rig = Rig::new(false, (100, 30), 15);
+fn everything_that_looks_clickable_is() {
+    let mut rig = Rig::new(false, (160, 48), 15);
     rig.live(0);
-    rig.press(' ');
-    rig.press('K');
-    let before = rig.app.optic().pending_flatline.clone();
-    let mut s = fixtures::snapshot(SourceKind::Live, rig.app.control().generation, 1);
-    for (i, p) in s.processes.iter_mut().rev().enumerate() {
-        p.cpu_percent = Some(1000.0 - i as f32);
-    }
-    let ram = s.ram_total_bytes;
-    sort_by_rank(&mut s.processes, ram);
-    rig.feed(s);
-    assert!(before.is_some());
-    assert_eq!(rig.app.optic().pending_flatline, before);
+    let l = rig.layout();
+    let selected = |rig: &Rig| {
+        let tasks = rig.app.tasks();
+        tasks.rows[tasks.selected.unwrap()].app_key.clone()
+    };
+    // A row, and again to open it.
+    rig.click(10, l.table.y + 2);
+    assert_eq!(selected(&rig), "chrome");
+    let rows = rig.app.tasks().rows.len();
+    rig.click(10, l.table.y + 2);
+    assert_eq!(rig.app.tasks().rows.len(), rows + 2);
+    // Below the last row there is nothing to select.
+    rig.click(10, l.table.bottom() - 1);
+    assert_eq!(selected(&rig), "chrome");
+    // A tower.
+    let tower = rig.app.city().towers[3].clone();
+    rig.click(tower.x + tower.width / 2, l.city.bottom() - 6);
+    assert_eq!(selected(&rig), tower.app_key);
+    // A column title.
+    let memory = table_columns(l.table)[1];
+    rig.click(memory.1 + 4, l.table.y);
+    assert_eq!(rig.app.tasks().sort, Metric::Memory);
+    // The question: outside does nothing, then Cancel, then End task.
+    let hint = |key| {
+        let hints = footer_hints(l.footer);
+        hints.into_iter().find(|h| h.key == key).unwrap().x + 1
+    };
+    let [_, yes, no] = confirm_layout(Rect::new(0, 0, 160, 48));
+    rig.click(hint("Del"), l.footer.y);
+    assert!(rig.app.tasks().confirm.is_some());
+    rig.click(1, 1);
+    rig.click(hint("q"), l.footer.y);
+    assert!(rig.app.tasks().confirm.is_some() && !rig.app.should_quit());
+    rig.click(no.x + 1, no.y);
+    assert!(rig.app.tasks().confirm.is_none());
+    assert_eq!(rig.live_calls.load(Ordering::SeqCst), 0);
+    rig.click(hint("Del"), l.footer.y);
+    rig.click(yes.x + 1, yes.y);
+    assert!(rig.await_blackout().is_some());
+    assert_eq!(rig.live_calls.load(Ordering::SeqCst), 2);
 }
 
 #[test]
@@ -326,18 +367,13 @@ fn a_mode_switch_isolates_both_sources() {
     for i in 0..5 {
         rig.live(i);
     }
-    rig.press(' ');
     for _ in 0..7 {
         rig.press('d');
     }
     assert_eq!(rig.app.control().kind, SourceKind::Demo);
     assert!(rig.app.control().generation > old);
-    assert!(rig.app.optic().target.is_none());
-    let city = rig.app.city();
-    assert!(
-        city.buildings.iter().all(|b| b.billboard.is_none()),
-        "old signs remain"
-    );
+    assert!(rig.app.tasks().rows.is_empty(), "old rows remain");
+    assert!(rig.app.city().towers.is_empty(), "old towers remain");
     let before = rig.app.city().psychosis.clone();
     rig.feed(fixtures::overload_snapshot(SourceKind::Live, old, 6));
     rig.run_frames(0.2);
@@ -368,7 +404,7 @@ fn resuming_applies_only_the_freshest_sample() {
         rig.live(i);
     }
     assert_eq!(*rig.app.city(), frozen, "paused city must not move");
-    assert!(rig.screen().contains("PAUSED"));
+    assert!(rig.screen().contains("Paused"));
     rig.press('p');
     assert_eq!(rig.app.city().psychosis.neural_history.len(), 2);
 }
@@ -387,15 +423,7 @@ fn process_churn_stays_bounded_and_keeps_drawing() {
         rig.run_frames(0.2);
         rig.screen();
     }
-    assert!(
-        rig.app
-            .city()
-            .buildings
-            .iter()
-            .filter(|b| b.billboard.is_some())
-            .count()
-            <= 8
-    );
+    assert!(rig.app.city().towers.len() <= TOWER_COUNT);
     assert!(rig.app.city().rain.len() <= 400);
 }
 
@@ -436,14 +464,14 @@ fn warmup_and_missing_sensors_are_labelled_not_zeroed() {
     rig.run_frames(0.1);
     let screen = rig.screen();
     assert!(
-        screen.contains("WARMUP") && screen.contains("--"),
+        screen.contains("first readings") && screen.contains("CPU --"),
         "{screen}"
     );
     let mut s = fixtures::snapshot(SourceKind::Live, generation, 1);
     s.gpu = None;
     rig.feed(s);
     rig.run_frames(0.1);
-    assert!(rig.screen().contains("PROXY"), "{}", rig.screen());
+    assert!(rig.screen().contains("about "), "{}", rig.screen());
 }
 
 /// Without the kitty protocol a held key arrives as a stream of ordinary presses.
@@ -462,12 +490,13 @@ fn holding_a_key_toggles_once_and_cannot_confirm() {
     assert!(rig.app.control().paused);
     rig.press('p');
     rig.live(1);
-    rig.press(' ');
-    rig.press('K');
-    rig.now += Duration::from_millis(33);
-    assert!(rig.app.optic().pending_flatline.is_some());
-    hold(&mut rig, 'K');
-    assert!(rig.app.optic().pending_flatline.is_some());
+    rig.delete();
+    for _ in 0..30 {
+        rig.now += Duration::from_millis(33);
+        let key = KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE);
+        rig.app.on_key(key, rig.now);
+    }
+    assert!(rig.app.tasks().confirm.is_some());
     assert_eq!(rig.live_calls.load(Ordering::SeqCst), 0);
 }
 
@@ -479,5 +508,23 @@ fn an_unmeasured_process_shows_dashes_instead_of_zero() {
     s.processes[1].name = "newcomer".into();
     rig.feed(s);
     rig.run_frames(0.1);
-    assert!(rig.screen().contains("NEWCOMER --"), "{}", rig.screen());
+    let screen = rig.screen();
+    let row = screen.lines().rfind(|l| l.contains("newcomer")).unwrap();
+    assert!(row.contains("--"), "{row}");
+}
+
+#[test]
+fn the_view_key_gives_the_whole_screen_to_the_list_or_the_city() {
+    let mut rig = Rig::new(false, (100, 30), 15);
+    rig.live(0);
+    rig.press('v');
+    assert!(rig.screen().contains("warming_up"), "every app fits now");
+    rig.press('v');
+    let screen = rig.screen();
+    assert!(
+        !screen.contains("warming_up") && screen.contains("rustc"),
+        "{screen}"
+    );
+    rig.press('v');
+    assert!(rig.screen().contains("Disk I/O"));
 }

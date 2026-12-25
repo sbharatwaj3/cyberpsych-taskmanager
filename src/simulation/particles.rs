@@ -58,7 +58,7 @@ impl Particles {
     /// Matches the spinners to the core loads, leaving those that still belong where they are.
     pub(super) fn retune_spinners(&mut self, city: &mut CityState) {
         let area = usize::from(city.width) * usize::from(city.height);
-        let mut room = MAX_SPINNERS.min(area.div_ceil(12));
+        let mut room = MAX_SPINNERS.min(area.div_ceil(40));
         let mut wanted = vec![0_u8; self.cores.len()];
         for threshold in SPINNER_LOADS {
             for (count, load) in wanted.iter_mut().zip(&self.cores) {
@@ -176,6 +176,10 @@ mod tests {
     use crate::simulation::CitySimulation;
     use std::time::Duration;
 
+    fn feed(sim: &mut CitySimulation, s: &SystemSnapshot) {
+        sim.observe(s, &group_apps(s), Metric::Cpu);
+    }
+
     fn frame() -> Duration {
         Duration::from_millis(50)
     }
@@ -185,7 +189,7 @@ mod tests {
         let mut sim = CitySimulation::new(5, w, h);
         let mut s = fixtures::snapshot(SourceKind::Demo, 1, 0);
         edit(&mut s);
-        sim.observe(&s);
+        feed(&mut sim, &s);
         sim.advance(frame());
         sim.state().clone()
     }
@@ -225,11 +229,11 @@ mod tests {
         let mut sim = CitySimulation::new(5, 158, 43);
         let mut s = fixtures::snapshot(SourceKind::Demo, 1, 0);
         s.cpu_per_core = vec![30.0; 4];
-        sim.observe(&s);
+        feed(&mut sim, &s);
         let before = sim.state().spinners.clone();
         s.sample_sequence = 1;
         s.cpu_per_core[0] = 90.0;
-        sim.observe(&s);
+        feed(&mut sim, &s);
         let kept = &sim.state().spinners;
         assert!(kept.len() > before.len());
         for old in &before {
@@ -279,7 +283,7 @@ mod tests {
     /// Distance each drop falls during one second of `steps` equal frames.
     fn fall(steps: u32) -> Vec<f32> {
         let mut sim = CitySimulation::new(9, 98, 30);
-        sim.observe(&fixtures::snapshot(SourceKind::Demo, 1, 0));
+        feed(&mut sim, &fixtures::snapshot(SourceKind::Demo, 1, 0));
         sim.advance(Duration::ZERO);
         let ys = |sim: &CitySimulation| sim.state().rain.iter().map(|r| r.y).collect::<Vec<_>>();
         let mut last = ys(&sim);
@@ -308,7 +312,7 @@ mod tests {
     fn a_long_gap_is_skipped_not_replayed() {
         let build = || {
             let mut sim = CitySimulation::new(9, 98, 30);
-            sim.observe(&fixtures::snapshot(SourceKind::Demo, 1, 0));
+            feed(&mut sim, &fixtures::snapshot(SourceKind::Demo, 1, 0));
             sim
         };
         let (mut slept, mut normal) = (build(), build());
@@ -347,7 +351,7 @@ mod tests {
             (60, 13),
         ] {
             storm.sample_sequence += 1;
-            sim.observe(&storm);
+            feed(&mut sim, &storm);
             sim.resize(w, h);
             for i in 0..60 {
                 let c = sim.state();
@@ -371,14 +375,7 @@ mod tests {
     #[test]
     fn frames_do_not_reallocate() {
         let mut sim = CitySimulation::new(2, 300, 100);
-        let buffers = |c: &CityState| {
-            (
-                c.rain.as_ptr(),
-                c.spinners.as_ptr(),
-                c.shuttles.as_ptr(),
-                c.buildings.as_ptr(),
-            )
-        };
+        let buffers = |c: &CityState| (c.rain.as_ptr(), c.spinners.as_ptr(), c.shuttles.as_ptr());
         let before = buffers(sim.state());
         for i in 0..20 {
             let s = if i % 2 == 0 {
@@ -386,7 +383,7 @@ mod tests {
             } else {
                 fixtures::snapshot(SourceKind::Demo, 1, i)
             };
-            sim.observe(&s);
+            feed(&mut sim, &s);
             for _ in 0..20 {
                 sim.advance(frame());
             }
@@ -410,14 +407,21 @@ mod tests {
     fn displayed_values_ease_towards_the_newest_sample() {
         let mut sim = CitySimulation::new(5, 98, 30);
         let mut s = fixtures::snapshot(SourceKind::Demo, 1, 0);
-        sim.observe(&s);
-        assert_eq!(values(sim.state()), [0.5625, 0.125, 61.0, 970.0, 16.0]);
+        feed(&mut sim, &s);
+        assert_eq!(values(sim.state()), [0.0, 0.125, 61.0, 970.0, 16.0]);
+        for _ in 0..200 {
+            sim.advance(frame());
+        }
+        assert!(
+            (sim.state().ram_ratio - 0.5625).abs() < 1e-4,
+            "lights came on"
+        );
         s.sample_sequence = 1;
         s.ram_used_bytes = s.ram_total_bytes;
-        s.gpu.as_mut().unwrap().temp_celsius = 91.0;
-        sim.observe(&s);
-        assert_eq!(sim.state().ram_ratio, 0.5625, "no jump on a sample");
-        let mut last = 0.5625;
+        s.gpu.as_mut().unwrap().temp_celsius = Some(91.0);
+        feed(&mut sim, &s);
+        assert!(sim.state().ram_ratio < 0.57, "no jump on a sample");
+        let mut last = sim.state().ram_ratio;
         for _ in 0..20 {
             sim.advance(frame());
             let now = sim.state().ram_ratio;
@@ -431,10 +435,10 @@ mod tests {
     #[test]
     fn an_unavailable_reading_holds_the_last_visual_value() {
         let mut sim = CitySimulation::new(5, 98, 30);
-        sim.observe(&fixtures::snapshot(SourceKind::Demo, 1, 0));
+        feed(&mut sim, &fixtures::snapshot(SourceKind::Demo, 1, 0));
         let mut gap = fixtures::warmup_snapshot(1);
         gap.sample_sequence = 1;
-        sim.observe(&gap);
+        feed(&mut sim, &gap);
         for _ in 0..40 {
             sim.advance(frame());
         }
@@ -446,13 +450,13 @@ mod tests {
     fn reduced_motion_has_no_particles_and_no_easing() {
         let mut sim = CitySimulation::new(5, 98, 30);
         let mut s = fixtures::snapshot(SourceKind::Demo, 1, 0);
-        sim.observe(&s);
+        feed(&mut sim, &s);
         sim.advance(frame());
         assert!(!sim.state().rain.is_empty());
         sim.set_reduced_motion(true);
         s.sample_sequence = 1;
         s.ram_used_bytes = s.ram_total_bytes;
-        sim.observe(&s);
+        feed(&mut sim, &s);
         assert_eq!(sim.state().ram_ratio, 1.0);
         sim.advance(frame());
         sim.resize(120, 40);

@@ -4,6 +4,7 @@
 use ratatui::DefaultTerminal;
 use ratatui::backend::CrosstermBackend;
 use ratatui::crossterm::cursor::{Hide, Show};
+use ratatui::crossterm::event::{DisableMouseCapture, EnableMouseCapture};
 use ratatui::crossterm::execute;
 use ratatui::crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
@@ -40,7 +41,7 @@ impl TerminalGuard {
         ACTIVE.store(true, Ordering::SeqCst);
         let setup = || {
             enable_raw_mode()?;
-            execute!(stdout(), EnterAlternateScreen, Hide)?;
+            execute!(stdout(), EnterAlternateScreen, EnableMouseCapture, Hide)?;
             ratatui::Terminal::new(CrosstermBackend::new(stdout()))
         };
         setup()
@@ -59,7 +60,7 @@ fn restore() {
     if ACTIVE.swap(false, Ordering::SeqCst) {
         // Best effort: there is nowhere left to report a failure, and each step is independent.
         let _ = disable_raw_mode();
-        let _ = execute!(stdout(), LeaveAlternateScreen, Show);
+        let _ = execute!(stdout(), DisableMouseCapture, LeaveAlternateScreen, Show);
     }
 }
 

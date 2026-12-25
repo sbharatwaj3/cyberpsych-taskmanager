@@ -1,10 +1,11 @@
-//! User intents, overlay state, and the identity-bound termination contract.
+//! User intents and the identity-bound termination contract.
 
+use super::apps::Metric;
 use super::telemetry::{ProcessIdentity, SourceKind};
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
-/// One target, captured when the user pressed `Shift+K` and never rewritten afterwards.
+/// One process to end, captured when the user asked for it and never rewritten afterwards.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FlatlineRequest {
     pub identity: ProcessIdentity,
@@ -12,75 +13,46 @@ pub struct FlatlineRequest {
     pub source_generation: u64,
 }
 
+/// Everything one confirmation covers: a single process, or all processes of an app.
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EndTask {
+    /// Key of the app, for its tower.
+    pub app_key: String,
+    /// As shown in the question.
+    pub title: String,
+    pub source: SourceKind,
+    pub source_generation: u64,
+    /// Oldest first, so an app's main process goes before the ones it would restart.
+    pub targets: Vec<FlatlineRequest>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UserAction {
-    ToggleOptic,
-    /// Next billboard, or next row while the finder is open.
-    TargetNext,
-    TargetPrev,
-    OpenFuzzySearch,
-    FuzzyInput(char),
-    FuzzyBackspace,
-    FuzzyConfirm,
-    RequestFlatline,
-    ConfirmFlatline,
-    /// `Esc` / `N`: closes only the topmost overlay.
+    /// Rows to move by; negative is up.
+    Move(i32),
+    First,
+    Last,
+    /// Show or hide the processes of the selected app.
+    Expand(bool),
+    ToggleExpand,
+    SortBy(Metric),
+    NextSort,
+    OpenFilter,
+    FilterInput(char),
+    FilterBackspace,
+    /// Keep the filter and go back to the list.
+    FilterDone,
+    AskEndTask,
+    Confirm,
+    /// `Esc` / `N`: closes only the topmost thing.
     Dismiss,
     ToggleHelp,
-    // Handled by the application, not the scanner.
+    // Handled by the application.
+    NextView,
     CycleTheme,
     ToggleDemoMode,
     TogglePause,
     Quit,
-}
-
-pub const CPU_HISTORY_LEN: usize = 60;
-pub const FUZZY_RESULT_LIMIT: usize = 10;
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct FuzzyMatch {
-    pub identity: ProcessIdentity,
-    pub name: String,
-    pub cpu_percent: Option<f32>,
-    pub memory_bytes: u64,
-}
-
-/// Details of the locked target, refreshed from each sample.
-#[derive(Debug, Clone, PartialEq)]
-pub struct TargetDetails {
-    pub identity: ProcessIdentity,
-    pub name: String,
-    pub cpu_percent: Option<f32>,
-    pub memory_bytes: u64,
-    pub disk_read_bytes_per_sec: Option<u64>,
-    pub disk_write_bytes_per_sec: Option<u64>,
-    pub exe_path: Option<String>,
-    /// Oldest first, at most [`CPU_HISTORY_LEN`], one entry per fresh sample.
-    pub cpu_history: Vec<f32>,
-    /// Billboard slot, or `None` when the process was locked through the finder and is not
-    /// on the skyline.
-    pub slot: Option<usize>,
-}
-
-#[derive(Debug, Clone, PartialEq, Default)]
-pub struct OpticOverlayState {
-    pub active: bool,
-    pub target: Option<TargetDetails>,
-    /// Slot the reticle is sliding from; equal to the target slot when at rest.
-    pub reticle_from_slot: Option<usize>,
-    /// 0..=1 progress of the slide.
-    pub reticle_progress: f32,
-    /// 0..=1 progress of the drawer sliding up.
-    pub drawer_progress: f32,
-    pub fuzzy_open: bool,
-    pub fuzzy_query: String,
-    pub fuzzy_matches: Vec<FuzzyMatch>,
-    pub fuzzy_cursor: usize,
-    /// Set while the `[Y/N]` confirmation is up. Topmost overlay whenever present.
-    pub pending_flatline: Option<FlatlineRequest>,
-    /// `(message, milliseconds remaining)`.
-    pub status_banner: Option<(String, u32)>,
-    pub show_help: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -105,12 +77,15 @@ pub enum KillOutcome {
     },
 }
 
-/// An outcome together with the request it answers, so a late result from an old source can
-/// be recognized and dropped.
+/// An outcome together with the task it answers, so a late result from an old source can be
+/// recognized and dropped.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FlatlineReport {
-    pub request: FlatlineRequest,
+pub struct EndReport {
+    pub task: EndTask,
+    /// `Flatlined` only if every target is gone; otherwise the first thing that went wrong.
     pub outcome: KillOutcome,
+    /// How many targets this ended.
+    pub ended: usize,
 }
 
 /// Runs on the action worker, never on the UI thread.
@@ -123,12 +98,3 @@ pub trait ProcessTerminator: Send {
 /// Demo-only kill channel: the demo terminator inserts, the demo source stops emitting the
 /// process and clears the set on the next cycle. Nothing here can reach the OS.
 pub type DemoKillSwitch = Arc<Mutex<HashSet<ProcessIdentity>>>;
-
-/// What confirming will actually do, shown inside the `[Y/N]` prompt.
-pub fn termination_notice(source: SourceKind) -> &'static str {
-    match source {
-        SourceKind::Demo => "SIMULATED: no real process is touched",
-        SourceKind::Live if cfg!(windows) => "FORCED: ends at once, unsaved work is lost",
-        SourceKind::Live => "SIGTERM: asks the process to exit",
-    }
-}

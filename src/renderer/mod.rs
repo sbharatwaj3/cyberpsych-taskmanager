@@ -1,10 +1,9 @@
-//! Drawing. A pure function of `RenderView`. Agent 3.
+//! Drawing. A pure function of `RenderView`.
 
 mod canvas;
 mod caps;
 mod glitch;
-mod hud;
-mod overlay;
+mod panels;
 mod signs;
 
 use crate::contracts::*;
@@ -23,25 +22,24 @@ pub fn draw(frame: &mut Frame, view: &RenderView) {
 }
 
 fn render(buf: &mut Buffer, area: Rect, view: &RenderView) {
-    let layout = screen_layout(area);
+    let layout = screen_layout(area, view.view);
     if layout.mode == LayoutMode::TooSmall {
-        hud::too_small(buf, area, &view.palette);
+        panels::too_small(buf, area, &view.palette);
     } else {
         canvas::draw(buf, layout.city, view);
         signs::draw(buf, layout.city, view);
         glitch::apply(buf, layout.city, view);
-        if layout.mode == LayoutMode::Full {
-            hud::border(buf, layout.city_frame, view);
-        }
-        hud::header(buf, layout.header, view);
-        hud::footer(buf, layout.footer, view);
-        // The confirmation lives in the drawer and is always the topmost overlay.
-        if view.optic.pending_flatline.is_some() {
-            overlay::modals(buf, area, view);
-            overlay::drawer(buf, layout.drawer, view);
-        } else {
-            overlay::drawer(buf, layout.drawer, view);
-            overlay::modals(buf, area, view);
+        panels::header(buf, layout.header, view);
+        panels::summary(buf, layout.summary, view);
+        panels::meters(buf, layout.meters, view);
+        panels::table(buf, layout.table, view);
+        panels::detail(buf, layout.detail, view);
+        panels::footer(buf, layout.footer, view);
+        // The question is always the topmost thing.
+        if view.tasks.confirm.is_some() {
+            panels::question(buf, area, view);
+        } else if view.tasks.show_help {
+            panels::help(buf, area, view);
         }
     }
     caps::apply(buf, area, view.caps);

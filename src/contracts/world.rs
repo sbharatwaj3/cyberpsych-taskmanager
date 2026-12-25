@@ -2,8 +2,6 @@
 //! `_px` vertical units are half-blocks (two per terminal row). The origin is the top-left
 //! cell of the city canvas, not of the screen.
 
-use super::telemetry::ProcessIdentity;
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum PsychosisTier {
     Baseline,
@@ -21,11 +19,6 @@ pub struct PsychosisState {
     /// Unsmoothed value of the latest sample, 0..=1.
     pub raw_index: f32,
     pub tier: PsychosisTier,
-    /// Strongest valid contribution, e.g. `RAM SATURATION 94%`. `Some` from SignalBleed up.
-    pub breach_reason: Option<String>,
-    /// Process worth inspecting: identity and name. `Some` from SignalBleed up.
-    /// Informational only: it never changes the selection.
-    pub suggestion: Option<(ProcessIdentity, String)>,
     /// Oldest first, one entry per fresh sample, at most [`NEURAL_HISTORY_LEN`].
     pub neural_history: Vec<f32>,
 }
@@ -36,40 +29,38 @@ impl Default for PsychosisState {
             index: 0.0,
             raw_index: 0.0,
             tier: PsychosisTier::Baseline,
-            breach_reason: None,
-            suggestion: None,
             neural_history: Vec::new(),
         }
     }
 }
 
 pub const BLACKOUT_MS: u16 = 1500;
+/// Most apps that get a tower, and so the number of tower colors.
+pub const TOWER_COUNT: usize = 8;
 
+/// The tower of one app. Its color is that of its slot, in the list as well.
 #[derive(Debug, Clone, PartialEq)]
-pub struct Billboard {
-    /// 0-based, left to right. The reticle shows `slot_index + 1`.
-    pub slot_index: usize,
-    pub identity: ProcessIdentity,
-    /// Uppercase process name without the load figure. The renderer appends and truncates.
-    pub label: String,
-    /// One-logical-core scale, so it can exceed 100. `None` until measured.
-    pub load_percent: Option<f32>,
+pub struct Tower {
+    /// 0-based, left to right. An app keeps its slot, and color, while it stays near the top.
+    pub slot: usize,
+    pub app_key: String,
+    pub name: String,
+    /// The value that sets the height, ready to print.
+    pub reading: String,
+    pub x: u16,
+    pub width: u16,
+    /// Columns the sign may use, centered on the tower.
+    pub sign_width: u16,
+    /// Current height; eases towards the target.
+    pub height_px: f32,
+    pub target_px: f32,
+    /// Share of the machine's CPU, 0..=1. Lights the windows.
+    pub glow: f32,
+    /// Picks the architecture. The same app always looks the same.
+    pub style: u64,
     pub is_spiking: bool,
     /// Non-zero only after a confirmed exit. Counts down from [`BLACKOUT_MS`].
     pub blackout_remaining_ms: u16,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct Building {
-    pub id: usize,
-    pub x: u16,
-    /// 6..=14 columns.
-    pub width: u16,
-    pub height_px: u16,
-    pub window_cols: u16,
-    pub window_rows: u16,
-    pub window_seed: u64,
-    pub billboard: Option<Billboard>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -100,6 +91,15 @@ pub struct StreetShuttle {
     pub is_write: bool,
 }
 
+/// Share of the canvas below the waterline.
+const WATER: f32 = 0.2;
+
+/// First pixel row of the water, on a canvas of `height` cells.
+pub fn waterline(height: u16) -> u16 {
+    let px = height * 2;
+    px - ((f32::from(px) * WATER) as u16 & !1)
+}
+
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct CityState {
     /// Canvas size in cells.
@@ -108,7 +108,8 @@ pub struct CityState {
     /// Animation clock. Frozen while paused. All time-based visuals derive from this, not
     /// from a frame count, so they look the same at 15 and 60 FPS.
     pub elapsed_ms: u64,
-    pub buildings: Vec<Building>,
+    /// At most one per slot.
+    pub towers: Vec<Tower>,
     pub spinners: Vec<TrafficSpinner>,
     pub rain: Vec<RainDrop>,
     pub shuttles: Vec<StreetShuttle>,

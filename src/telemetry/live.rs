@@ -130,9 +130,13 @@ impl LiveTelemetrySource {
             started: Instant::now(),
             last_sample: None,
             name: if platform::is_wsl_guest() {
-                "LIVE // WSL GUEST"
+                "Linux (inside WSL)"
+            } else if cfg!(windows) {
+                "Windows"
+            } else if cfg!(target_os = "macos") {
+                "macOS"
             } else {
-                "LIVE"
+                "Linux"
             },
             system: System::new().ok(),
             networks: Networks::new().ok(),
@@ -173,6 +177,7 @@ impl LiveTelemetrySource {
             disk_read_bytes_per_sec,
             disk_write_bytes_per_sec,
             gpu: self.gpu.as_ref().and_then(gpu::Sensor::read),
+            sensor_celsius: None,
             processes: Vec::new(),
             simulated_exits: Vec::new(),
         };
@@ -328,6 +333,8 @@ fn process_sample(
             owner_id: known.native.as_ref().map(|n| n.owner.clone()),
         },
         name,
+        title: None,
+        gpu_percent: None,
         cpu_percent: (cpu_ready && cpu_readable).then(|| process.cpu_usage()),
         memory_bytes: process.memory(),
         disk_read_bytes_per_sec: read.update(totals[0], elapsed).filter(|_| disk_readable),
@@ -338,10 +345,10 @@ fn process_sample(
 }
 
 impl TelemetrySource for LiveTelemetrySource {
-    fn sample(&mut self) -> SystemSnapshot {
+    fn sample(&mut self) -> Option<SystemSnapshot> {
         let now = Instant::now();
         let last = self.last_sample.replace(now);
-        self.sample_after(last.map_or(Duration::ZERO, |last| now - last))
+        Some(self.sample_after(last.map_or(Duration::ZERO, |last| now - last)))
     }
 
     fn source_name(&self) -> &'static str {
@@ -361,12 +368,11 @@ mod gpu {
             Nvml::init().ok().map(Self)
         }
 
-        /// The first NVIDIA device. `None` without a temperature, the one reading the sky and
-        /// the thermal load depend on.
+        /// The first NVIDIA device.
         pub fn read(&self) -> Option<GpuMetrics> {
             let device = self.0.device_by_index(0).ok()?;
             Some(GpuMetrics {
-                temp_celsius: device.temperature(TemperatureSensor::Gpu).ok()? as f32,
+                temp_celsius: (device.temperature(TemperatureSensor::Gpu).ok()).map(|t| t as f32),
                 name: device.name().map_or("NVIDIA GPU".into(), |n| sanitize(&n)),
                 utilization_percent: device.utilization_rates().ok().map(|u| u.gpu as f32),
                 vram_bytes: device.memory_info().ok().map(|m| (m.used, m.total)),
@@ -491,7 +497,7 @@ mod tests {
     #[test]
     fn live_samples_warm_up_then_report_this_process() {
         let mut source = LiveTelemetrySource::new(7);
-        let first = source.sample();
+        let first = source.sample().unwrap();
         assert_eq!((first.source_generation, first.sample_sequence), (7, 0));
         assert_eq!(first.source, SourceKind::Live);
         assert!(first.ram_total_bytes > 0);
@@ -506,7 +512,7 @@ mod tests {
         }));
 
         std::thread::sleep(Duration::from_millis(300));
-        let second = source.sample();
+        let second = source.sample().unwrap();
         assert_eq!(second.sample_sequence, 1);
         assert!(second.timestamp_ms >= first.timestamp_ms + 300);
         assert!((0.0..=100.0).contains(&second.cpu_total_percent.expect("CPU is warm")));
@@ -588,7 +594,7 @@ mod tests {
             let p = s.processes.iter().find(|p| p.identity.pid == pid);
             p.map(|p| p.name.clone())
         };
-        let name = find(&source.sample()).expect("child is listed");
+        let name = find(&source.sample().unwrap()).expect("child is listed");
         assert!(name.starts_with("evil-"), "{name:?}");
         assert!(source.known.keys().any(|k| k.0 == child.id()));
 
@@ -598,7 +604,7 @@ mod tests {
         if let Ok(pinned) = platform::ProcessBackend::open(&backend, child.id()) {
             assert_eq!(pinned.wait_exit(5 * SECOND), Ok(true));
         }
-        assert_eq!(find(&source.sample()), None);
+        assert_eq!(find(&source.sample().unwrap()), None);
         assert!(source.known.keys().all(|k| k.0 != child.id()));
         child.wait().unwrap();
     }
@@ -606,7 +612,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn kernel_threads_and_threads_are_not_processes() {
-        let snapshot = LiveTelemetrySource::new(1).sample();
+        let snapshot = LiveTelemetrySource::new(1).sample().unwrap();
         for p in &snapshot.processes {
             let status = std::fs::read_to_string(format!("/proc/{}/status", p.identity.pid));
             let Ok(status) = status else { continue };
@@ -618,11 +624,7 @@ mod tests {
 
     #[test]
     fn source_is_labelled_inside_wsl() {
-        let expected = if platform::is_wsl_guest() {
-            "LIVE // WSL GUEST"
-        } else {
-            "LIVE"
-        };
-        assert_eq!(LiveTelemetrySource::new(1).source_name(), expected);
+        let name = LiveTelemetrySource::new(1).source_name();
+        assert_eq!(name.contains("WSL"), platform::is_wsl_guest(), "{name}");
     }
 }
