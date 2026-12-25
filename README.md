@@ -1,108 +1,113 @@
 # CYBERPSYCH
 
-Your machine as a neon city. A terminal system monitor whose live telemetry drives a procedural skyline, and whose interface breaks down as the load climbs.
+Your task manager as a neon city. Type `cybertask` in any terminal on Windows to see what is slowing the machine down, and end it.
 
-![The demo at Neural Overload](docs/demo.png)
+![The list and the city, with sample data](docs/list.png)
+
+The list works like Task Manager: processes are grouped into apps, every column sorts, and the heavier the use, the warmer the cell. The sentence at the top names the bottleneck. The city is the same data as a picture: each of the biggest apps is a tower, in the same color as its row.
 
 | You see | It means |
 | :-- | :-- |
-| Lit windows, street level upward | RAM in use |
-| Amber windows at the top of the lit part | Swap / page file pressure |
-| Light trails between towers | Load per CPU core (more, faster, hot at 80%) |
-| Rooftop signs | Top processes by CPU + RAM; crimson flicker means a spike |
-| Rain density and slant | Network throughput |
-| Sky from indigo to violet to crimson | GPU temperature, or a CPU-based estimate labelled `PROXY` |
-| Shuttles on the street | Disk reads and writes |
+| A tower | One app. The taller, the more it uses of the column you sort by; the exact value is on its sign |
+| Lit windows in a tower | How busy that app is |
+| Lit windows in the background | Memory in use |
+| Glow on the horizon, blue to magenta to orange | Overall load |
+| Moon, white to red | Temperature |
+| Lights in the sky | Busy processor cores |
+| Rain, and the shuttles on the quay | Network, and disk reads and writes |
 
-Four tiers follow a smoothed load index: **Baseline**, **Overclocked** (0.35), **Signal Bleed** (0.65) and **Neural Overload** (0.85). From Signal Bleed up, the header names the main cause and brackets mark a process worth inspecting; at Neural Overload the header names it too. It only ever suggests; nothing is selected or ended for you.
+Under heavy load the city starts to glitch. The list, the totals and the signs stay steady.
 
-## Install and run
+![The demo, overloaded](docs/demo.png)
 
-Needs [Rust](https://rustup.rs) 1.95 or newer.
+## Install
 
-```sh
+### Windows, through WSL (recommended with Smart App Control)
+
+Windows **Smart App Control** blocks every unsigned program, including ones you compile yourself, and has no exception list. So the program runs inside WSL and reads *Windows* through Windows' own PowerShell. Nothing has to be turned off.
+
+Needs WSL with Ubuntu, and [Rust](https://rustup.rs) and a C compiler inside it. Then, in PowerShell:
+
+```powershell
 git clone https://github.com/sbharatwaj3/cyberpsych-taskmanager
 cd cyberpsych-taskmanager
-cargo run --locked --release -- --demo   # 45-second scripted tour, no real load
-cargo run --locked --release             # live
-cargo install --locked --path .          # put `cyberpsych` on your PATH
+powershell -ExecutionPolicy Bypass -File scripts\install-windows.ps1
 ```
 
-Prebuilt binaries for Windows, Linux and macOS are attached to each [CI run](https://github.com/sbharatwaj3/cyberpsych-taskmanager/actions). They are unsigned.
+This builds the program, puts a small launcher in `%USERPROFILE%\.cybertask\bin` and adds that folder to your user `PATH`. Open a new terminal and type `cybertask`. If WSL has been idle, it takes about 5 seconds to wake up; the first readings follow about 3 seconds later.
 
-**Windows:** the usual toolchain needs the Visual Studio C++ Build Tools. **Smart App Control**, if it is on, blocks every unsigned program, including ones you compile yourself (`os error 4551`). In that case run it inside WSL, where it reports the Linux guest and not your Windows host.
+### Natively on Windows, Linux or macOS
+
+```sh
+cargo install --locked --path .   # Rust 1.95 or newer
+cyberpsych
+```
+
+Unsigned prebuilt programs are attached to each [CI run](https://github.com/sbharatwaj3/cyberpsych-taskmanager/actions).
 
 | Option | |
 | :-- | :-- |
-| `--demo` | Start in the demo |
+| `--demo` | Start in the simulated 45-second demo |
+| `--guest` | Inside WSL: show the Linux guest instead of Windows |
 | `--theme <name>` | `midnight-grid` (default), `red-circuit`, `amber-rain`, `ghost` |
 | `--fps <15..60>` | Default 30 |
-| `--seed <n>` | City layout; the same seed gives the same skyline |
-| `--reduced-motion` | No particles, glitches or slides; every reading stays |
+| `--seed <n>` | Movement of rain and traffic |
+| `--reduced-motion` | Nothing moves by itself |
 | `--ascii` | For fonts without block and Braille characters |
-
-On Windows true color is assumed. Elsewhere it is detected from `COLORTERM` or Windows Terminal; if your terminal supports it but the sky looks banded, run with `COLORTERM=truecolor`.
 
 ## Keys
 
+Everything can also be clicked: rows, column titles, towers, the hints at the bottom, and the buttons of the question. The wheel scrolls. Hold `Shift` to select text with the mouse.
+
 | Key | |
 | :-- | :-- |
-| `Space` / `Tab` | Optic Scan: target signs, open the inspector |
-| `j` `k` / `←` `→` | Next / previous target |
-| `/` | Find any process; `Enter` locks it, `Esc` closes |
-| `Shift+K` | Flatline the target, after a `Y/N` confirmation |
-| `t` `d` `p` | Theme, demo on/off, pause |
-| `?` | Help |
-| `Esc` | Close the topmost overlay |
-| `q` / `Ctrl+C` | Quit |
+| `↑` `↓` `PgUp` `PgDn` `Home` `End` | Choose an app |
+| `Enter` / `→` `←` | Show or hide the processes of an app |
+| `Del` | End the chosen app or process, after a `Y/N` question |
+| `/` | Search by name or PID; `Esc` clears |
+| `s` | Sort by the next column |
+| `v` | City and list, list only, city only |
+| `t` `d` `p` | Colors, demo, pause |
+| `?` `q` | Help, quit |
 
-## Ending processes
+## Ending tasks
 
-`Shift+K` asks first, showing the name, the PID and what will happen. Linux and WSL send `SIGTERM`. Windows has no polite equivalent, so it ends the process at once and unsaved work is lost.
+`Del` asks first and says how many processes are meant. On Windows they end at once, so unsaved work is lost. Linux programs are asked to close (`SIGTERM`).
 
-The confirmation is tied to one process instance by PID, creation time and owner, held through a kernel handle (Windows) or pidfd (Linux). If the process exits, its PID is reused, or it turns into another program, nothing is sent. CYBERPSYCH refuses processes of other users, critical system processes and services, its own ancestors, terminals, and anything it cannot identify. It never asks for elevated rights and never retries. The rooftop goes dark only after the exit was observed.
+Every process is tied to its PID, creation time and owner, and is held open while those are checked and while it is ended. If it exits, or its PID goes to another program, nothing is sent. Refused are processes of other users, services, critical Windows processes, terminals, and whatever `cybertask` itself runs in. It never asks for administrator rights and never retries. A tower goes dark only when its app was seen to end.
 
-On macOS the inspector is read-only, because there is no verified identity-bound way to end a process there.
+On macOS nothing can be ended, because there is no verified way to hold on to one exact process there.
 
 ## Readings
 
-- Sampled once per second. `--` means not available, never zero. Rates appear with the second sample. On Windows, a newly seen process shows its CPU from the third.
-- CPU in the footer is 0–100% of the machine. Per process it is 0–100% **per core**, so a process using four cores reads 400%.
-- RAM and VRAM: GiB / MiB (1024-based). NET: KB/s, received plus sent (1 KB = 1000 bytes). DISK: MB/s, read plus write (1 MB = 1,000,000 bytes).
-- GPU data needs an NVIDIA card and driver, and covers the first GPU. Otherwise temperature is `PROXY`: 38 °C + 0.52 × CPU%.
-- Load index = 0.30 CPU + 0.30 RAM + 0.25 thermal (45 °C to 85 °C) + 0.15 process spike, smoothed with α = 0.22 per sample.
-- After 3 seconds without a sample the header says `STALE` and live actions are refused.
+- One sample per second. `--` means not available, never zero.
+- CPU is a share of the whole machine, as in Task Manager. The total is Windows' *% Processor Time*; Task Manager's own total can differ, because it may use a different counter.
+- Memory of a process on Windows is its private working set, as in Task Manager. GB and MB are 1024-based.
+- GPU shows the busiest engine. Per app it is available on the Windows host only.
+- Disk I/O per app is everything it reads and writes, which on Windows includes the network and other devices. The Disk total covers the disks only.
+- Temperature comes from an NVIDIA GPU, or from the machine's own sensor. Without either it is estimated from the CPU load and marked `about`.
+- Load = 0.30 CPU + 0.30 memory + 0.25 temperature (45 to 85 °C) + 0.15 for a sudden jump of one process, smoothed.
+- After 4 seconds without a sample the header says `Not updating` and nothing can be ended.
 
-Known limits: on macOS, an idle process may keep showing its last CPU value (a `sysinfo` behaviour). On Windows, per-process disk figures include all file and device I/O. Ending CYBERPSYCH itself from outside (`kill`) skips the screen cleanup; run `reset` afterwards.
+Known limits: ending the program from outside (`kill`) skips the screen cleanup; run `reset` afterwards. On macOS an idle process may keep showing its last CPU value.
 
 ## Performance
 
-Measured with a release build on WSL 2 (Ubuntu 26.04, Ryzen AI 9 465), 20 seconds each, percent of one core, excluding the terminal's own work:
-
-| | |
-| :-- | :-- |
-| Live, 80x24, 30 FPS | 0.8% |
-| Live, 80x24, 60 FPS | 1.6% |
-| Live, 160x48, 30 FPS | 1.6% |
-| Demo under full load, 160x48 | 2.3% |
-| `--reduced-motion`, 80x24 | 0.3% |
-| Live, 80x24, 30 FPS, **430 processes** | 3.3% |
-
-All but the last were taken with about 30 processes. Reading every process once a second dominates on a busy machine, so a typical desktop will be over the 2% design target. Native Windows and macOS are not measured.
+On a Ryzen AI 9 465 with about 430 Windows processes, seen from WSL: the program itself uses about 3% of one core, and its PowerShell reader about 11% of one core. Together that is about 0.7% of the machine. Your terminal needs some more to draw a large animated window; `--reduced-motion` avoids that.
 
 ## What has been tested
 
 | Host | Automated tests | Real program in a terminal |
 | :-- | :-- | :-- |
-| WSL 2, Ubuntu 26.04 (no NVIDIA GPU) | yes | tmux: live, demo, all overlays, and ending a throwaway process through the UI |
-| Windows Server (GitHub Actions) | yes, including ending a throwaway process | ConPTY: live, demo, resize, quit |
+| Windows 11 through WSL 2 | yes, including reading the real host and ending a throwaway Windows process | Windows console: start, list, mouse, sorting, quit. Total CPU, memory and disk compared with `Get-Counter` |
+| Windows Server, native (GitHub Actions) | yes, including ending a throwaway process | ConPTY: live, demo, resize, quit |
 | Ubuntu (GitHub Actions) | yes, including ending a throwaway process | pty: live, demo, resize, quit |
 | macOS (GitHub Actions) | yes | pty: live, demo, resize, quit |
 
-Not tested: a Windows 11 desktop, Windows Terminal, macOS Terminal, or any machine with an NVIDIA GPU.
+Not tested: ending a task by hand through the finished interface on Windows, any machine with an NVIDIA GPU, and Windows in a language other than English.
 
 ## Development
 
-`cargo test --locked --all-targets`, `cargo clippy --locked --all-targets -- -D warnings`, `cargo fmt --check`. `python scripts/smoke.py <binary>` drives the real program in a real pseudo-terminal (on Windows, `pip install pywinpty` first). CI runs all of it on Windows, Linux and macOS.
+`cargo test --locked --all-targets`, `cargo clippy --locked --all-targets -- -D warnings`, `cargo fmt --check`. `python scripts/smoke.py <binary>` drives the real program in a pseudo-terminal (on Windows, `pip install pywinpty` first). `cargo run --example gallery -- windows 20 midnight 160 48` prints one screen with sample data. CI runs the tests on Windows, Linux and macOS.
 
-The code is split into `contracts` (shared types), `platform` (OS process adapter), `telemetry`, `simulation`, `renderer`, `optic` (targeting and termination) and `app`. Differences from the original spec are listed in [docs/DEVIATIONS.md](docs/DEVIATIONS.md).
+The code is split into `contracts` (shared types), `platform` (reading and ending processes), `telemetry`, `simulation` (the city's state), `renderer`, `tasks` (the list), `optic` (termination policy) and `app`. Differences from the original spec are listed in [docs/DEVIATIONS.md](docs/DEVIATIONS.md).

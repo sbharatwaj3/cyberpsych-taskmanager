@@ -2,6 +2,21 @@
 
 Where the build intentionally differs from `docs/superpowers/specs/cyberpsych-spec.md`, and why.
 
+## Second version: a task manager first
+
+After using the first version, the owner asked for the real Windows host, one short command, a list that reads like Task Manager, and a much bolder city. That replaced these parts of the spec:
+
+- **The Windows host is read from WSL through Windows PowerShell.** Smart App Control blocks a native build on the owner's machine and has no exceptions. `--guest` shows the Linux guest as before.
+- **A list instead of Optic Scan.** Target slots, the reticle, the inspector drawer and the fuzzy finder are gone. There is one list with grouping, sorting, search and a detail panel, and everything can be clicked.
+- **Plain words** instead of `FLATLINE`, `BREACH` and `NEURAL OVERLOAD`.
+- **CPU per app is a share of the machine,** as in Task Manager, not of one core.
+- **Tower height means something.** It was random. Now it follows the sorted column, on a curve, because most apps use a percent or two; the exact value is on the sign.
+- **A whole app can be ended with one question.** Its processes are ended one after the other, oldest first, each with all checks of its own. After 15 seconds the rest is left alone.
+- **Critical Windows processes are recognized by owner and name from WSL,** because PowerShell cannot ask Windows for the "critical" flag. The native Windows build still asks.
+- **Swap no longer tints windows,** the breach wording and the suggested suspect are gone, and the moon shows the temperature instead of the whole sky.
+
+Sections below that mention Optic Scan, `Shift+K` or signs per screen width describe the first version.
+
 ## Safety
 
 - **Program name is part of the check.** The spec binds a confirmation to PID, creation time and owner. On Linux `exec` swaps the program while keeping all three, so the prompt could name one program and end another. The live name must match too.
