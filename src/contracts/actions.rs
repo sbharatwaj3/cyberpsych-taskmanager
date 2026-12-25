@@ -22,6 +22,8 @@ pub struct EndTask {
     pub title: String,
     pub source: SourceKind,
     pub source_generation: u64,
+    /// Processes the app has, including those that are not ours to end.
+    pub app_size: usize,
     /// Oldest first, so an app's main process goes before the ones it would restart.
     pub targets: Vec<FlatlineRequest>,
 }
@@ -90,6 +92,12 @@ pub struct EndReport {
 
 /// Runs on the action worker, never on the UI thread.
 pub trait ProcessTerminator: Send {
+    /// A reason to leave the whole task alone, checked before anything is signalled: ending
+    /// half of an app is worse than ending none of it.
+    fn refuse(&mut self, _task: &EndTask) -> Option<KillOutcome> {
+        None
+    }
+
     /// Calls `report` with `Pending` once if the request was accepted, then exactly once
     /// with a final outcome. Signals the target at most once.
     fn terminate(&mut self, request: &FlatlineRequest, report: &mut dyn FnMut(KillOutcome));

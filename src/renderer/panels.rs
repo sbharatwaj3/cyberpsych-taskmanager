@@ -464,7 +464,7 @@ pub(super) fn detail(buf: &mut Buffer, area: Rect, view: &RenderView) {
         let columns = |pid: &str, cpu: &str, memory: &str, io: &str| {
             format!("{pid:<12}{cpu:>8}{memory:>11}{io:>12}")
         };
-        let title = columns("Process", "CPU", "Memory", "Disk I/O");
+        let title = columns("Process", "CPU", "Memory", "I/O");
         Pen::new(buf, row(first)).put(&title, dim);
         let room = usize::from(last - first - 1);
         let shown = if d.processes.len() > room {
@@ -486,8 +486,13 @@ pub(super) fn detail(buf: &mut Buffer, area: Rect, view: &RenderView) {
             Pen::new(buf, row(first + 1 + shown as u16)).put(&more, dim);
         }
     }
-    let hint = if d.is_locked {
+    let hint = if d.endable == 0 {
         "Part of the system, so it can't be ended here.".to_owned()
+    } else if d.endable < d.count {
+        format!(
+            "Del ends {} of its {} processes, after asking.",
+            d.endable, d.count
+        )
     } else if d.count > 1 {
         format!("Del ends all {} processes, after asking.", d.count)
     } else {
@@ -566,8 +571,20 @@ pub(super) fn question(buf: &mut Buffer, area: Rect, view: &RenderView) {
     let bg = palette.panel;
     let row = |i: u16| Rect::new(inside.x, inside.y + i, inside.width, 1);
     let scope = match task.targets.as_slice() {
-        [only] => format!("One process, PID {}.", only.identity.pid),
-        all => format!("All {} of its processes.", all.len()),
+        [only] if task.app_size == 1 => {
+            format!("{}, PID {}.", only.displayed_name, only.identity.pid)
+        }
+        some if some.len() < task.app_size => format!(
+            "{} of its {} processes. The others are not yours to end.",
+            some.len(),
+            task.app_size
+        ),
+        // The title is whatever its publisher wrote, so the program is named as well.
+        all => format!(
+            "All {} of its processes ({}).",
+            all.len(),
+            all[0].displayed_name
+        ),
     };
     Pen::new(buf, row(1)).put(&scope, bold(palette.text_bright, bg));
     let text = consequence(view, task.source);

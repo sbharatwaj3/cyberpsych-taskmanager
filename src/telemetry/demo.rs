@@ -149,9 +149,9 @@ impl TelemetrySource for DemoStressTelemetrySource {
         if second >= COLLAPSE_SEC
             && let Some(i) = processes.iter().position(|p| p.name == CULPRIT)
         {
-            processes.remove(i);
+            let culprit = processes.remove(i);
             if second == COLLAPSE_SEC {
-                simulated_exits.push(app_key(CULPRIT));
+                simulated_exits.push(app_key(&culprit));
             }
         }
 
@@ -325,7 +325,7 @@ mod tests {
     fn culprit_exits_once_at_second_39() {
         let (mut source, _) = demo(3);
         let samples: Vec<_> = (0..CYCLE).map(|_| source.sample().unwrap()).collect();
-        let culprit = app_key(CULPRIT);
+        let culprit = CULPRIT.to_lowercase().replace(".exe", "");
         for (second, s) in samples.iter().enumerate() {
             assert_eq!(named(s, CULPRIT).is_some(), second < 39, "second {second}");
             let expected: &[_] = if second == 39 {

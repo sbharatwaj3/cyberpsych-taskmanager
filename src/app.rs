@@ -227,8 +227,7 @@ impl App {
     fn ended_whole_app(&self, task: &EndTask) -> bool {
         self.snapshot.as_ref().is_some_and(|s| {
             let mut others = s.processes.iter().filter(|p| {
-                app_key(&p.name) == task.app_key
-                    && !task.targets.iter().any(|t| t.identity == p.identity)
+                app_key(p) == task.app_key && !task.targets.iter().any(|t| t.identity == p.identity)
             });
             others.next().is_none()
         })
@@ -297,6 +296,10 @@ impl App {
         let at = (x, y).into();
         let l = self.layout;
         if l.footer.contains(at) {
+            // A message covers the hints, and a hidden button must not react.
+            if self.tasks.state().banner.is_some() {
+                return;
+            }
             let hint = footer_hints(l.footer)
                 .into_iter()
                 .find(|h| (h.x..h.x + h.width).contains(&x));
@@ -532,6 +535,7 @@ mod tests {
                 title: "x".into(),
                 source: SourceKind::Demo,
                 source_generation: 1,
+                app_size: 1,
                 targets: Vec::new(),
             }),
             typing: true,

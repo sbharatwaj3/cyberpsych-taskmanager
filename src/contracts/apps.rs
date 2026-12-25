@@ -21,7 +21,7 @@ impl Metric {
             Self::Cpu => "CPU",
             Self::Memory => "Memory",
             Self::Gpu => "GPU",
-            Self::Io => "Disk I/O",
+            Self::Io => "I/O",
         }
     }
 }
@@ -142,7 +142,17 @@ pub struct AppUsage {
     pub members: Vec<usize>,
 }
 
-pub fn app_key(process_name: &str) -> String {
+/// Program name and title together: unrelated programs often share a file name such as
+/// `launcher.exe`, and ending one of them must not end the other.
+pub fn app_key(process: &ProcessSample) -> String {
+    let name = program_name(&process.name);
+    match &process.title {
+        Some(title) => format!("{name}\t{title}"),
+        None => name,
+    }
+}
+
+fn program_name(process_name: &str) -> String {
     let lower = process_name.to_lowercase();
     lower.strip_suffix(".exe").unwrap_or(&lower).to_owned()
 }
@@ -152,12 +162,12 @@ pub fn group_apps(snapshot: &SystemSnapshot) -> Vec<AppUsage> {
     let mut index = HashMap::new();
     let mut apps: Vec<AppUsage> = Vec::new();
     for (i, process) in snapshot.processes.iter().enumerate() {
-        let key = app_key(&process.name);
+        let key = app_key(process);
         let usage = Usage::of(process, snapshot);
         let at = *index.entry(key).or_insert_with_key(|key| {
             apps.push(AppUsage {
                 key: key.clone(),
-                name: String::new(),
+                name: process.title.as_ref().unwrap_or(&process.name).clone(),
                 usage: Usage::default(),
                 members: Vec::new(),
             });
@@ -169,17 +179,7 @@ pub fn group_apps(snapshot: &SystemSnapshot) -> Vec<AppUsage> {
         } else {
             app.usage = app.usage.plus(usage);
         }
-        if app.name.is_empty() {
-            // Names arrive a little later than the processes themselves.
-            app.name = process.title.clone().unwrap_or_default();
-        }
         app.members.push(i);
-    }
-    for app in &mut apps {
-        if app.name.is_empty() {
-            app.name
-                .clone_from(&snapshot.processes[app.members[0]].name);
-        }
     }
     apps
 }
@@ -203,11 +203,11 @@ mod tests {
     fn processes_of_one_program_add_up() {
         let mut s = fixtures::snapshot(SourceKind::Live, 1, 0);
         for p in s.processes.iter_mut().filter(|p| p.name == "chrome") {
-            p.title = (p.identity.pid == 4110).then(|| "Google Chrome".into());
+            p.title = Some("Google Chrome".into());
         }
         let apps = group_apps(&s);
         assert_eq!(apps.len(), 11);
-        let chrome = apps.iter().find(|a| a.key == "chrome").unwrap();
+        let chrome = apps.iter().find(|a| a.name == "Google Chrome").unwrap();
         assert_eq!(
             (chrome.members.len(), chrome.name.as_str()),
             (2, "Google Chrome")
@@ -219,6 +219,32 @@ mod tests {
             fixtures::GIB * 5 + fixtures::GIB / 8
         );
         assert_eq!(chrome.usage.io, Some(336_000));
+    }
+
+    #[test]
+    fn programs_that_only_share_a_file_name_stay_apart() {
+        let mut s = fixtures::snapshot(SourceKind::Live, 1, 0);
+        for (i, title) in [
+            "Vendor A Launcher",
+            "Vendor B Launcher",
+            "Vendor A Launcher",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            s.processes[i].name = ["Launcher", "launcher.exe"][i % 2].into();
+            s.processes[i].title = Some(title.into());
+        }
+        // Not described yet, so nobody can say which of the two it is.
+        s.processes[3].name = "Launcher".into();
+        let found = |name: &str| {
+            let apps = group_apps(&s);
+            let app = apps.iter().find(|a| a.name == name);
+            app.map_or(0, |a| a.members.len())
+        };
+        assert_eq!(found("Vendor A Launcher"), 2);
+        assert_eq!(found("Vendor B Launcher"), 1);
+        assert_eq!(found("Launcher"), 1);
     }
 
     #[test]
@@ -244,7 +270,7 @@ mod tests {
         assert_eq!(bytes(3 * fixtures::GIB / 2), "1.5 GB");
         assert_eq!(rate(Some(999)), "0 KB/s");
         assert_eq!(rate(Some(2_500_000)), "2.5 MB/s");
-        assert_eq!(app_key("Chrome.EXE"), "chrome");
+        assert_eq!(program_name("Chrome.EXE"), "chrome");
     }
 
     #[test]

@@ -494,7 +494,8 @@ fn facade(buf: &mut Buffer, area: Rect, t: &Tower, palette: &Palette) {
     let roof = (f32::from(waterline(area.height)) - t.height_px) / 2.0;
     // Below the sign, the roof and any setback.
     let top = roof.max(0.0) as u16 + 2 + t.height_px as u16 / 14;
-    let letters: Vec<char> = t.app_key.to_uppercase().chars().collect();
+    let program = t.app_key.split('\t').next().unwrap_or_default();
+    let letters: Vec<char> = program.to_uppercase().chars().collect();
     let is_plain_text = letters.iter().all(char::is_ascii_alphanumeric);
     let room = usize::from(bottom.saturating_sub(top));
     if t.width < 7 || letters.is_empty() || !is_plain_text || letters.len() > room {
@@ -508,6 +509,10 @@ fn facade(buf: &mut Buffer, area: Rect, t: &Tower, palette: &Palette) {
         mix(hue, WHITE, 0.42)
     };
     let x = area.x + t.x + t.width / 2;
+    // Right after a resize the city can still be wider than the screen.
+    if x + 1 >= area.right() {
+        return;
+    }
     let plate = mix(
         palette.building_silhouette,
         hue,

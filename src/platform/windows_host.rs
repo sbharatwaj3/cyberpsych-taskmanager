@@ -4,9 +4,22 @@
 use super::{NativeIdentity, PinnedProcess, PlatformError, ProcessBackend};
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::Path;
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::mpsc::{Receiver, sync_channel};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
+
+/// Far beyond the few seconds that Windows needs for the first answer on a busy machine, and
+/// beyond the longest wait a request can ask for.
+const ANSWER_WITHIN: Duration = Duration::from_secs(30);
+
+/// PID, on Windows, of the helper that ends tasks. 0 until it has answered.
+static HELPER_PID: AtomicU32 = AtomicU32::new(0);
+
+pub fn helper_pid() -> Option<u32> {
+    Some(HELPER_PID.load(Ordering::Relaxed)).filter(|pid| *pid != 0)
+}
 
 const POWERSHELL: &str = "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe";
 
@@ -27,7 +40,8 @@ pub fn is_available() -> bool {
 pub struct Helper {
     child: Option<Child>,
     input: Option<ChildStdin>,
-    output: BufReader<ChildStdout>,
+    /// Filled by a thread of its own, so that a wait can be given up.
+    output: Receiver<String>,
 }
 
 impl Helper {
@@ -43,10 +57,23 @@ impl Helper {
             .spawn()?;
         let input = child.stdin.take();
         let output = child.stdout.take().ok_or(io::ErrorKind::BrokenPipe)?;
+        let (lines, received) = sync_channel(64);
+        std::thread::spawn(move || {
+            let mut output = BufReader::new(output);
+            let mut line = Vec::new();
+            while output.read_until(b'\n', &mut line).is_ok_and(|n| n > 0) {
+                let text = String::from_utf8_lossy(&line);
+                let text = text.trim_end_matches(['\r', '\n']).to_owned();
+                line.clear();
+                if lines.send(text).is_err() {
+                    return;
+                }
+            }
+        });
         Ok(Self {
             child: Some(child),
             input,
-            output: BufReader::new(output),
+            output: received,
         })
     }
 
@@ -56,14 +83,15 @@ impl Helper {
         input.flush()
     }
 
-    /// The next line without its ending. The helper going away is an error.
+    /// The next line without its ending. A helper that is gone or stuck is an error, after
+    /// which it must not be used again.
     pub fn read_line(&mut self) -> io::Result<String> {
-        let mut line = Vec::new();
-        if self.output.read_until(b'\n', &mut line)? == 0 {
-            return Err(io::ErrorKind::UnexpectedEof.into());
-        }
-        let line = String::from_utf8_lossy(&line);
-        Ok(line.trim_end_matches(['\r', '\n']).to_owned())
+        self.output.recv_timeout(ANSWER_WITHIN).map_err(|e| {
+            if let Some(child) = &mut self.child {
+                let _ = child.kill();
+            }
+            io::Error::new(io::ErrorKind::TimedOut, e)
+        })
     }
 }
 
@@ -114,10 +142,17 @@ impl Session {
             helper.read_line().map_err(broken)
         };
         let owner = parse(&ask("M")?)?.concat();
-        let lineage = parse(&ask("A")?)?
+        let lineage: Vec<u32> = parse(&ask("A")?)?
             .into_iter()
             .filter_map(|pid| pid.parse().ok())
             .collect();
+        // It always has a parent. Without one, we could not tell what we run in.
+        let [own, _, ..] = lineage[..] else {
+            return Err(PlatformError::Other(
+                "Windows did not name our parents".into(),
+            ));
+        };
+        HELPER_PID.store(own, Ordering::Relaxed);
         Ok(Self {
             helper,
             owner,
@@ -243,7 +278,7 @@ impl PinnedProcess for HostProcess {
     }
 
     fn wait_exit(&self, timeout: Duration) -> Result<bool, PlatformError> {
-        let request = format!("W {} {}", self.pid, timeout.as_millis().min(60_000));
+        let request = format!("W {} {}", self.pid, timeout.as_millis().min(20_000));
         Ok(self.link.ask(&request)?.first().is_some_and(|f| f == "1"))
     }
 }

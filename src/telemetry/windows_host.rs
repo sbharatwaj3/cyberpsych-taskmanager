@@ -2,7 +2,7 @@
 //! counters; everything is turned into rates here, between two samples.
 
 use crate::contracts::*;
-use crate::platform::windows_host::Helper;
+use crate::platform::windows_host::{self, Helper};
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::time::{Duration, Instant};
@@ -36,6 +36,8 @@ struct Description {
 #[derive(Default)]
 struct Raw {
     clock: u64,
+    /// PID of the helper that sent this.
+    helper: Option<u32>,
     /// `(core, idle time, time stamp)`.
     cores: Vec<(String, u64, u64)>,
     memory: [u64; 4],
@@ -67,7 +69,10 @@ impl Raw {
             field?.trim().parse().ok()
         }
         match tag {
-            "T" => self.clock = number(text())?,
+            "T" => {
+                self.clock = number(text())?;
+                self.helper = number(text()).and_then(|pid| u32::try_from(pid).ok());
+            }
             "C" => {
                 let core = text()?.to_owned();
                 self.cores.push((core, number(text())?, number(text())?));
@@ -276,7 +281,11 @@ impl WindowsHostSource {
             .iter()
             .map(|p| ((p.pid, p.start), p))
             .collect();
-        let processes = raw.processes.iter().map(|p| {
+        // Our own helpers would only invite the user to break the monitor.
+        let ending_helper = windows_host::helper_pid();
+        let is_ours = |pid| raw.helper == Some(pid) || ending_helper == Some(pid);
+        let listed = raw.processes.iter().filter(|p| !is_ours(p.pid));
+        let processes = listed.map(|p| {
             let key = (p.pid, p.start);
             let old = old.get(&key).filter(|_| is_usable);
             let description = self.described.get(&key).cloned().unwrap_or_default();
@@ -301,7 +310,11 @@ impl WindowsHostSource {
             }
         });
         let mut processes: Vec<_> = processes.collect();
-        let [total, free, pages_used, pages] = raw.memory;
+        let [mut total, free, pages_used, pages] = raw.memory;
+        if free == 0 {
+            // The reading failed. No machine runs without a free byte.
+            total = 0;
+        }
         sort_by_rank(&mut processes, total);
 
         // Zero kelvin and the like are how firmware says "no sensor".
@@ -379,7 +392,8 @@ mod tests {
         P\t8\t56\t0\t1024\t0\t0\tC#\n\
         I\t7\t55\tS-1\tC:\\x\\chrome.exe\tGoogle\u{1b} Chrome\n\
         garbage\nP\tnot\ta number\nQ\t1\n";
-    const LATER: &str = "T\t10020000000\n\
+    const LATER: &str = "T\t10020000000\t9\n\
+        P\t9\t1\t0\t1\t0\t0\tpowershell\n\
         C\t0,10\t950\t1100\nC\t0,2\t1000\t1100\n\
         M\t16000\t4000\t10\t40\n\
         D\t2100\t200\n\
@@ -416,6 +430,7 @@ mod tests {
         // Two seconds later.
         let s = source.snapshot(Raw::parse(LATER.lines()));
         assert_eq!((s.source_generation, s.sample_sequence), (3, 1));
+        assert_eq!(s.processes.len(), 2, "without the helper itself");
         assert_eq!(s.cpu_per_core, [0.0, 50.0], "in numeric order");
         close(s.cpu_total_percent, 25.0);
         assert_eq!(s.disk_read_bytes_per_sec, Some(1000));
@@ -439,6 +454,13 @@ mod tests {
         assert_eq!((other.name.as_str(), other.cpu_percent), ("C#", None));
         assert_eq!(other.identity.owner_id, None);
         assert_eq!(source.described.len(), 1);
+    }
+
+    #[test]
+    fn a_failed_memory_reading_is_not_a_full_machine() {
+        let answer = ANSWER.replace("M\t16000\t4000", "M\t16000\t0");
+        let s = WindowsHostSource::new(1).snapshot(Raw::parse(answer.lines()));
+        assert_eq!((s.ram_total_bytes, s.ram_ratio()), (0, 0.0));
     }
 
     #[test]

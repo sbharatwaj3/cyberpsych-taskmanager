@@ -73,7 +73,8 @@ pub struct Detail {
     pub count: usize,
     pub usage: Usage,
     pub path: Option<String>,
-    pub is_locked: bool,
+    /// How many of its processes can be ended here.
+    pub endable: usize,
     /// Percent of the machine, oldest first, at most [`HISTORY_LEN`].
     pub cpu_history: Vec<f32>,
     /// Bytes.

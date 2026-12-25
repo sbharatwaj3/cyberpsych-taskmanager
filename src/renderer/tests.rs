@@ -209,7 +209,7 @@ fn every_app_shows_its_name_count_and_readings() {
             "▼ CPU",
             "Memory",
             "GPU",
-            "Disk I/O",
+            "I/O",
             "rustc",
             "15.2%",
             "chrome (2)",

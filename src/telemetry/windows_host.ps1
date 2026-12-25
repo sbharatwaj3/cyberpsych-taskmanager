@@ -25,7 +25,7 @@ while ($null -ne [Console]::In.ReadLine()) {
     $p = Read-Counters 'Process'
     $c = (Read-Counters 'Processor Information')['% processor time']
     # Every counter here is timed by TimeStamp100nSec; CounterTimeStamp runs on another clock.
-    Write-Record 'T' $p['% processor time']['_total'].Sample.TimeStamp100nSec
+    Write-Record 'T' $p['% processor time']['_total'].Sample.TimeStamp100nSec $PID
     foreach ($i in $c.Values) {
         if ($i.InstanceName -notlike '*_total') { Write-Record 'C' $i.InstanceName $i.RawValue $i.Sample.TimeStamp100nSec }
     }
@@ -67,14 +67,18 @@ while ($null -ne [Console]::In.ReadLine()) {
     if ($waiting.Count -and ([DateTime]::UtcNow - $listed).TotalSeconds -gt 5) {
         $listed = [DateTime]::UtcNow
         $paths = @{}
-        foreach ($w in Get-CimInstance Win32_Process -Property ProcessId, ExecutablePath) { $paths[[int]$w.ProcessId] = $w.ExecutablePath }
+        foreach ($w in Get-CimInstance Win32_Process -Property ProcessId, ExecutablePath, CreationDate) { $paths[[int]$w.ProcessId] = $w }
     }
     $live = @{}
     if ($waiting.Count) { foreach ($q in [Diagnostics.Process]::GetProcesses()) { $live[$q.Id] = $q } }
     foreach ($e in @($waiting.GetEnumerator() | Sort-Object { -$_.Value.Ram })) {
         $id = $e.Key; $key = $e.Value.Key
         # Not in the list yet: ask again when it is next refreshed.
-        if (-not $paths.ContainsKey($id)) { continue }
+        $entry = $paths[$id]
+        if (-not $entry) { continue }
+        # The PID belonged to another process when the list was made. Its dates are cut to
+        # microseconds.
+        if ($entry.CreationDate -and [Math]::Abs($entry.CreationDate.ToFileTime() - [long]$key.Split(' ')[1]) -gt 10000) { continue }
         if ($budget.ElapsedMilliseconds -gt 600) { break }
         $known[$key] = $true
         $waiting.Remove($id)
@@ -85,7 +89,7 @@ while ($null -ne [Console]::In.ReadLine()) {
             # check that counts happens again when a task is ended.
             if ($q.get_SessionId() -eq $session -and $q.get_SafeHandle()) { $owner = $sid }
         } catch { }
-        $path = $paths[$id]
+        $path = $entry.ExecutablePath
         $title = ''
         if ($path) {
             if (-not $titles.ContainsKey($path)) { $titles[$path] = [Diagnostics.FileVersionInfo]::GetVersionInfo($path).FileDescription }

@@ -74,7 +74,7 @@ Everything can also be clicked: rows, column titles, towers, the hints at the bo
 
 `Del` asks first and says how many processes are meant. On Windows they end at once, so unsaved work is lost. Linux programs are asked to close (`SIGTERM`).
 
-Every process is tied to its PID, creation time and owner, and is held open while those are checked and while it is ended. If it exits, or its PID goes to another program, nothing is sent. Refused are processes of other users, services, critical Windows processes, terminals, and whatever `cybertask` itself runs in. It never asks for administrator rights and never retries. A tower goes dark only when its app was seen to end.
+Every process is tied to its PID, creation time and owner, and is held open while those are checked and while it is ended. If it exits, or its PID goes to another program, nothing is sent. Programs that only share a file name are separate apps. Refused are processes of other users, services, critical Windows processes, terminals, and whatever `cybertask` itself runs in; an app that hosts it, such as an editor with a built-in terminal, is left alone as a whole. It never asks for administrator rights and never retries. A tower goes dark only when its app was seen to end.
 
 On macOS nothing can be ended, because there is no verified way to hold on to one exact process there.
 
@@ -84,7 +84,7 @@ On macOS nothing can be ended, because there is no verified way to hold on to on
 - CPU is a share of the whole machine, as in Task Manager. The total is Windows' *% Processor Time*; Task Manager's own total can differ, because it may use a different counter.
 - Memory of a process on Windows is its private working set, as in Task Manager. GB and MB are 1024-based.
 - GPU shows the busiest engine. Per app it is available on the Windows host only.
-- Disk I/O per app is everything it reads and writes, which on Windows includes the network and other devices. The Disk total covers the disks only.
+- I/O per app is everything it reads and writes, which on Windows includes the network and other devices. The Disk total covers the disks only.
 - Temperature comes from an NVIDIA GPU, or from the machine's own sensor. Without either it is estimated from the CPU load and marked `about`.
 - Load = 0.30 CPU + 0.30 memory + 0.25 temperature (45 to 85 °C) + 0.15 for a sudden jump of one process, smoothed.
 - After 4 seconds without a sample the header says `Not updating` and nothing can be ended.

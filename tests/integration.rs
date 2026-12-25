@@ -243,11 +243,7 @@ fn ending_a_demo_app_removes_it_and_never_goes_live() {
     rig.press('y');
     assert_eq!(rig.await_blackout(), Some(task.app_key.clone()));
     let next = rig.demo.sample().unwrap();
-    assert!(
-        next.processes
-            .iter()
-            .all(|p| app_key(&p.name) != task.app_key)
-    );
+    assert!(next.processes.iter().all(|p| app_key(p) != task.app_key));
     assert_eq!(rig.live_calls.load(Ordering::SeqCst), 0);
 }
 
@@ -353,6 +349,12 @@ fn everything_that_looks_clickable_is() {
     assert!(rig.app.tasks().confirm.is_some() && !rig.app.should_quit());
     rig.click(no.x + 1, no.y);
     assert!(rig.app.tasks().confirm.is_none());
+    // The message about it covers the hints, which must not react then.
+    rig.click(hint("q"), l.footer.y);
+    assert!(rig.app.tasks().banner.is_some() && !rig.app.should_quit());
+    rig.run_frames(3.5);
+    rig.live(1);
+    rig.run_frames(2.0);
     assert_eq!(rig.live_calls.load(Ordering::SeqCst), 0);
     rig.click(hint("Del"), l.footer.y);
     rig.click(yes.x + 1, yes.y);
@@ -526,5 +528,5 @@ fn the_view_key_gives_the_whole_screen_to_the_list_or_the_city() {
         "{screen}"
     );
     rig.press('v');
-    assert!(rig.screen().contains("Disk I/O"));
+    assert!(rig.screen().contains("I/O"));
 }

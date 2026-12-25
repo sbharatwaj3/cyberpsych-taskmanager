@@ -126,13 +126,15 @@ impl LiveTerminator {
         if PROTECTED_PIDS.contains(&target.pid) || is_protected_name(&request.displayed_name) {
             return Err(protected("system or session process"));
         }
-        if self.backend.lineage().contains(&target.pid) {
-            return Err(protected("this monitor runs inside it"));
-        }
         match self.backend.current_owner() {
             None => return Err(protected("current user unknown")),
             Some(me) if me != *owner => return Err(protected("owned by another user")),
             Some(_) => {}
+        }
+        // After the owner, because an empty answer here means that nobody could tell.
+        let lineage = self.backend.lineage();
+        if lineage.is_empty() || lineage.contains(&target.pid) {
+            return Err(protected("this monitor runs inside it"));
         }
 
         let pinned = self.backend.open(target.pid)?;
@@ -184,6 +186,16 @@ impl LiveTerminator {
 }
 
 impl ProcessTerminator for LiveTerminator {
+    /// Ending an editor from its own terminal, say, would take the window away and leave the
+    /// rest of the editor running, because each ancestor is refused on its own.
+    fn refuse(&mut self, task: &EndTask) -> Option<KillOutcome> {
+        let lineage = self.backend.lineage();
+        let is_ancestor = |t: &FlatlineRequest| lineage.contains(&t.identity.pid);
+        (task.targets.len() > 1 && task.targets.iter().any(is_ancestor)).then(|| {
+            protected("this monitor runs inside it. Open it with Enter to end single processes")
+        })
+    }
+
     fn terminate(&mut self, request: &FlatlineRequest, report: &mut dyn FnMut(KillOutcome)) {
         match self.signal(request) {
             Ok(pinned) => {
@@ -327,6 +339,10 @@ fn run(terminator: &mut dyn ProcessTerminator, task: &EndTask, outbox: &SyncSend
             ended,
         });
     };
+    let refusal = catch_unwind(AssertUnwindSafe(|| terminator.refuse(task)));
+    if let Ok(Some(outcome)) = refusal {
+        return report(outcome, 0);
+    }
     let started = Instant::now();
     let (mut accepted, mut ended, mut problem) = (false, 0, None);
     for request in &task.targets {
@@ -499,6 +515,7 @@ mod tests {
             title: "rustc".into(),
             source: requests[0].identity.source,
             source_generation: 1,
+            app_size: requests.len(),
             targets: requests,
         }
     }
@@ -594,6 +611,14 @@ mod tests {
                 "ancestor",
                 Fake {
                     lineage: vec![10, PID, 20],
+                    ..Fake::default()
+                },
+                live(),
+            ),
+            (
+                "ancestry unknown",
+                Fake {
+                    lineage: vec![],
                     ..Fake::default()
                 },
                 live(),
@@ -1091,5 +1116,27 @@ mod tests {
             let last = next_report(&worker);
             assert_eq!((last.outcome, last.ended), (outcome, ended));
         }
+    }
+
+    /// Such as an editor, asked for from its own terminal.
+    #[test]
+    fn an_app_that_hosts_this_monitor_is_left_alone_as_a_whole() {
+        let fake = Fake {
+            lineage: vec![10, 20, 30],
+            ..Fake::default()
+        };
+        let worker = worker(&fake, LONG, &DemoKillSwitch::default());
+        let requests = [PID, 20].map(|pid| FlatlineRequest {
+            identity: fixtures::identity(SourceKind::Live, pid),
+            ..request(SourceKind::Live)
+        });
+        assert!(worker.submit(task(requests.to_vec())));
+        let report = next_report(&worker);
+        assert!(is_protected(&[report.outcome]));
+        assert_eq!(report.ended, 0);
+        assert!(
+            fake.log.lock().unwrap().is_empty(),
+            "nothing was even opened"
+        );
     }
 }

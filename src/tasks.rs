@@ -88,6 +88,7 @@ impl TaskList {
             }
         }
         self.arrange();
+        self.keep_selection_visible();
     }
 
     /// Drops everything tied to the old source. Called at the instant of a mode switch.
@@ -195,7 +196,9 @@ impl TaskList {
                 self.state.typing = false;
                 if !self.state.filter.is_empty() {
                     self.state.filter.clear();
+                    self.hold_order = Duration::ZERO;
                     self.arrange();
+                    self.keep_selection_visible();
                 }
             }
             AskEndTask => self.ask(),
@@ -296,6 +299,7 @@ impl TaskList {
 
     fn refilter(&mut self) {
         self.selected = None;
+        self.hold_order = Duration::ZERO;
         self.state.offset = 0;
         self.arrange();
     }
@@ -305,8 +309,7 @@ impl TaskList {
         let app = self.apps.iter().find(|a| a.key == key);
         wanted.is_empty()
             || app.is_some_and(|a| {
-                a.key.contains(&wanted)
-                    || a.name.to_lowercase().contains(&wanted)
+                a.key.to_lowercase().contains(&wanted)
                     || self.snapshot.as_ref().is_some_and(|s| {
                         let mut pids = a.members.iter().map(|&i| s.processes[i].identity.pid);
                         pids.any(|pid| pid.to_string() == wanted)
@@ -416,7 +419,7 @@ impl TaskList {
             count: members.len(),
             usage: app.usage,
             path: members.iter().find_map(|p| p.exe_path.clone()),
-            is_locked: !members.iter().any(|p| can_end(p)),
+            endable: members.iter().filter(|p| can_end(p)).count(),
             cpu_history: history.iter().map(|h| h.0).collect(),
             memory_history: history.iter().map(|h| h.1).collect(),
             processes: members
@@ -441,7 +444,7 @@ impl TaskList {
             .processes
             .iter()
             .filter(|p| match &row.key {
-                RowKey::App(key) => app_key(&p.name) == *key,
+                RowKey::App(key) => app_key(p) == *key,
                 RowKey::Process(id) => p.identity == *id,
             })
             .filter(|p| can_end(p))
@@ -455,6 +458,7 @@ impl TaskList {
         let task = EndTask {
             app_key: row.app_key.clone(),
             title,
+            app_size: row.count,
             source: snapshot.source,
             source_generation: snapshot.source_generation,
             targets,

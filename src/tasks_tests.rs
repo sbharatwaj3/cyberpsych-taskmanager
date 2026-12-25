@@ -136,6 +136,29 @@ fn search_matches_names_and_pids_and_escape_clears_it() {
 }
 
 #[test]
+fn the_selected_row_is_always_on_screen() {
+    let on_screen = |l: &TaskList| {
+        let s = l.state();
+        (s.offset..s.offset + 5).contains(&s.selected.unwrap())
+    };
+    let mut l = list();
+    find(&mut l, "warming_up");
+    l.handle(Move(0));
+    l.handle(Dismiss);
+    assert_eq!(selected(&l).app_key, "warming_up");
+    assert!(on_screen(&l));
+    l.handle(First);
+    l.tick(Duration::from_secs(4));
+    let mut s = sample(1);
+    for p in s.processes.iter_mut().filter(|p| p.name == "rustc") {
+        p.cpu_percent = Some(0.0);
+    }
+    l.observe(&s);
+    assert_eq!(selected(&l).app_key, "rustc");
+    assert!(on_screen(&l), "{:?}", l.state().selected);
+}
+
+#[test]
 fn sorting_goes_through_the_columns_and_back_to_the_top() {
     let mut l = list();
     l.handle(Last);
@@ -278,7 +301,7 @@ fn a_closed_app_leaves_the_selection_in_place() {
     l.handle(Move(2));
     let gone = selected(&l).app_key.clone();
     let mut s = sample(1);
-    s.processes.retain(|p| app_key(&p.name) != gone);
+    s.processes.retain(|p| app_key(p) != gone);
     l.observe(&s);
     assert_eq!(l.state().selected, Some(2));
     assert_ne!(selected(&l).app_key, gone);
